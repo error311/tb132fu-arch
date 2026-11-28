@@ -1,0 +1,10 @@
+[Plymouth Theme]
+Name=Arch support update
+Description=Verified Arch maintenance progress
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/tb132fu-arch-update
+ScriptFile=/usr/share/plymouth/themes/tb132fu-arch-update/tb132fu-arch-update.script
+MonospaceFont=monospace 13
+

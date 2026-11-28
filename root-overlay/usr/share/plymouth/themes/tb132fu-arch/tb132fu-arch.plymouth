@@ -1,0 +1,9 @@
+[Plymouth Theme]
+Name=Arch Linux ARM on TB132FU
+Description=Native Arch startup and orderly shutdown
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/tb132fu-arch
+ScriptFile=/usr/share/plymouth/themes/tb132fu-arch/tb132fu-arch.script
+MonospaceFont=monospace 13

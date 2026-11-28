@@ -1,0 +1,38 @@
+# Same upstream GNOME ABI and profiling support; native TB132FU panel adapter.
+pkgname=mutter
+pkgver=51.1
+pkgrel=1.5
+pkgdesc='GNOME Mutter with fitted TB132FU seamless refresh and matrix Night Light'
+arch=('aarch64')
+url='https://gitlab.gnome.org/GNOME/mutter'
+license=('GPL-2.0-or-later')
+provides=('libmutter-51.so' 'purepixel-tb132fu-panel=1')
+options=('!lto' '!debug')
+depends=(at-spi2-core cairo colord dconf egl-wayland fontconfig fribidi gdk-pixbuf2 glib2 glibc glycin gnome-desktop-4 gnome-settings-daemon graphene gsettings-desktop-schemas gtk4 harfbuzz iio-sensor-proxy lcms2 libcanberra libcolord libdisplay-info libdrm libei libgcc libgirepository libglvnd libgudev libinput libpipewire libsysprof-capture libwacom libx11 libxau libxcb libxcomposite libxcursor libxdamage libxext libxfixes libxi libxinerama libxkbcommon libxrandr mesa pango pipewire pixman python python-argcomplete python-dbus python-gobject startup-notification systemd-libs wayland xorg-xwayland)
+makedepends=('git' 'glib2-devel' 'gobject-introspection' 'meson' 'ninja' 'pkgconf' 'python-docutils' 'sysprof' 'wayland-protocols')
+source=("https://download.gnome.org/sources/mutter/51/mutter-$pkgver.tar.xz" '0001-tb132fu-native-panel.patch' 'tb132fu-panel-test.c')
+sha256sums=('0d311d87901dbcb94518fb89304febe30852ce5d8a4befa9f87e85c68eceefde' 'f0086bf9a39c307162d75a92393b6a139cc090af6f317113364b2030fc9a2feb' '340ad7bbaacff1692a020b8a1b14dda2f95c577e5fa1699b99b81943744386d2')
+prepare() {
+  cd "mutter-$pkgver"
+  patch -p1 < "$srcdir/0001-tb132fu-native-panel.patch"
+}
+build() {
+  CFLAGS='-O2 -pipe -g0' meson setup build "mutter-$pkgver" \
+    --prefix=/usr --libdir=lib --libexecdir=lib --sysconfdir=/etc \
+    --buildtype=release -Dtests=disabled -Dcogl_tests=false \
+    -Dclutter_tests=false -Dmutter_tests=false -Dinstalled_tests=false \
+    -Ddocs=false -Dprofiler=true -Ddevkit=disabled
+  meson compile -C build
+}
+check() {
+  local -a drm_flags
+  read -ra drm_flags <<< "$(pkg-config --cflags --libs libdrm)"
+  cc -Wall -Wextra -Werror -I"$srcdir/mutter-$pkgver/src" \
+    "$srcdir/tb132fu-panel-test.c" \
+    "$srcdir/mutter-$pkgver/src/backends/native/meta-kms-tb132fu.c" \
+    -o tb132fu-panel-test "${drm_flags[@]}"
+  ./tb132fu-panel-test
+}
+package() {
+  meson install -C build --no-rebuild --destdir "$pkgdir" --skip-subprojects
+}

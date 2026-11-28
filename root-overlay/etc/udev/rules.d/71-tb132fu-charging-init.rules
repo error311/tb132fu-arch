@@ -1,0 +1,4 @@
+# Retried on a real USB attach when the boot had no powered source.
+SUBSYSTEM=="power_supply", KERNEL=="usb", DEVPATH=="/devices/platform/charger/power_supply/usb", TAG+="systemd", ENV{SYSTEMD_WANTS}+="tb132fu-charging-init.service"
+SUBSYSTEM=="power_supply", KERNEL=="usb", DEVPATH=="/devices/platform/charger/power_supply/usb", ATTR{online}=="0", ENV{SYSTEMD_READY}="0"
+SUBSYSTEM=="power_supply", KERNEL=="usb", DEVPATH=="/devices/platform/charger/power_supply/usb", ATTR{online}=="1", ENV{SYSTEMD_READY}="1"

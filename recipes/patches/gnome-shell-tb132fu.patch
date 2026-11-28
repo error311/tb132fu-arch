@@ -1,0 +1,221 @@
+diff --git a/js/misc/brightnessManager.js b/js/misc/brightnessManager.js
+index 5e5c1df6e0ab8a6077556457c6df998d25fddfdd..b53418a48e88a87541f6ac8d0cf15d0f66fe7ace 100644
+--- a/js/misc/brightnessManager.js
++++ b/js/misc/brightnessManager.js
+@@ -15,11 +15,11 @@ const POWER_SCHEMA = 'org.gnome.settings-daemon.plugins.power';
+ 
+ class MonitorId {
+     constructor(options) {
+-        this._vendor = options.vendor;
+-        this._product = options.product;
+-        this._serial = options.serial;
+-        this._colorMode = options.colorMode;
+-        this._connector = options.connector;
++        this._vendor = options.vendor ?? '';
++        this._product = options.product ?? '';
++        this._serial = options.serial ?? '';
++        this._colorMode = options.colorMode ?? '';
++        this._connector = options.connector ?? '';
+     }
+ 
+     static fromMonitor(logicalMonitor) {
+@@ -70,6 +70,7 @@ export const BrightnessManager = GObject.registerClass({
+     Signals: {
+         'changed': {},
+         'user-update': {},
++        'brightness-changed': {},
+     },
+ }, class BrightnessManager extends GObject.Object {
+     constructor() {
+@@ -150,8 +151,42 @@ export const BrightnessManager = GObject.registerClass({
+     }
+ 
+     set autoBrightnessTarget(target) {
++        const previous = this._abTarget;
++        if (target === previous)
++            return;
+         this._abTarget = target;
+-        this._sync();
++
++        // Manual values are physical levels; automatic values are biases.
++        // Rebase only when entering/leaving automatic mode, preserving the
++        // current level rather than applying a bias as a panel brightness.
++        if ((target >= 0) !== (previous >= 0)) {
++            this._inhibitUpdates = true;
++            for (const scale of this._monitorScales.values()) {
++                const level = previous >= 0
++                    ? Math.clamp(previous + scale.value - 0.5, 0.0, 1.0)
++                    : scale.value;
++                scale.value = target >= 0
++                    ? Math.clamp(level - target + 0.5, 0.0, 1.0)
++                    : level;
++                scale._scaleChanged = true;
++            }
++            this._inhibitUpdates = false;
++        }
++        this._sync({showOSD: false});
++    }
++
++    getDisplayBrightness(scale) {
++        if (scale === this._globalScale)
++            return Math.max(...this.scales.map(s => this.getDisplayBrightness(s)));
++        return this._abTarget >= 0
++            ? Math.clamp(this._abTarget + scale.value - 0.5, 0.0, 1.0)
++            : scale.value;
++    }
++
++    setDisplayBrightness(scale, value) {
++        scale.value = this._abTarget >= 0
++            ? Math.clamp(value - this._abTarget + 0.5, 0.0, 1.0)
++            : value;
+     }
+ 
+     get globalScale() {
+@@ -213,9 +248,16 @@ export const BrightnessManager = GObject.registerClass({
+         global.set_persistent_state('brightnesses', tuple);
+     }
+ 
+-    _getSavedBrightnesses(monitors) {
++    _getSavedBrightnesses(monitors, current = []) {
+         const map = new Map();
+-        const saved = this._getState();
++        // Persistent values are physical levels, so reboot/re-enabling ALS
++        // cannot mistake yesterday's bias for a manual brightness.
++        const saved = [...current, ...this._getState().map(value => ({
++            ...value,
++            brightness: this._abTarget >= 0
++                ? Math.clamp(value.brightness - this._abTarget + 0.5, 0.0, 1.0)
++                : value.brightness,
++        }))];
+ 
+         for (const logicalMonitor of monitors) {
+             const mId = MonitorId.fromMonitor(logicalMonitor);
+@@ -244,7 +286,7 @@ export const BrightnessManager = GObject.registerClass({
+                 const mId = MonitorId.fromMonitor(scale.monitor);
+ 
+                 values = values.filter(v => !v.id.equalsExact(mId));
+-                values.push({id: mId, brightness: scale.value});
++                values.push({id: mId, brightness: this.getDisplayBrightness(scale)});
+             }
+ 
+             this._setState(values);
+@@ -260,14 +302,23 @@ export const BrightnessManager = GObject.registerClass({
+                     .some(m => m.get_backlight() && m.is_active());
+             });
+ 
++        // A refresh-rate change recreates scales too. Keep the live user
++        // preference rather than rebasing it on ALS-adjusted panel output or
++        // waiting for the asynchronous persistent-state write.
++        const current = [...this._monitorScales.values()].map(scale => ({
++            id: scale.monitorIdentity,
++            brightness: scale.value,
++        }));
++        const brightnesses = this._getSavedBrightnesses(monitors, current);
++
+         this._monitorScales.values().forEach(scale => scale.destroy());
+         this._monitorScales.clear();
+ 
+-        const brightnesses = this._getSavedBrightnesses(monitors);
+-
+         for (const monitor of monitors) {
+             const initialValue = brightnesses.get(monitor);
+             const scale = new MonitorBrightnessScale(monitor, initialValue);
++            if (initialValue < 0 && this._abTarget >= 0)
++                scale.value = Math.clamp(scale.value - this._abTarget + 0.5, 0.0, 1.0);
+             scale._scaleChanged = true;
+ 
+             scale.connectObject(
+@@ -315,7 +366,8 @@ export const BrightnessManager = GObject.registerClass({
+ 
+         // Handle changed backlights
+         for (const scale of this._monitorScales.values()) {
+-            if (scale.syncWithBacklight()) {
++            if (scale.syncWithBacklight(this._abTarget)) {
++                scale._scaleChanged = true;
+                 // disable dimming for all if we have a single system initiated
+                 // backlight change
+                 this._dimmingEnabled = false;
+@@ -389,6 +441,7 @@ export const BrightnessManager = GObject.registerClass({
+             this._saveBrightnesses();
+ 
+         this._inhibitUpdates = false;
++        this.emit('brightness-changed');
+     }
+ 
+     _showOSD(monitorScales) {
+@@ -487,11 +540,15 @@ const MonitorBrightnessScale = GObject.registerClass({
+         super(name, initialValue >= 0 ? initialValue : 1.0, nSteps);
+ 
+         this._monitor = monitor;
++        this._monitorIdentity = MonitorId.fromMonitor(monitor);
+         this._currentBacklightBrightness = -1;
+         this._scaleFactor = 1.0;
+ 
++        // The initial value is a user preference, not necessarily the current
++        // panel level while ALS or dimming is active. The manager applies the
++        // complete target once; avoid an intermediate physical brightness flash.
+         if (initialValue >= 0)
+-            this.setBacklight(initialValue);
++            this._currentBacklightBrightness = this._getBacklights()[0].brightness;
+         else
+             this.syncWithBacklight();
+ 
+@@ -506,6 +563,10 @@ const MonitorBrightnessScale = GObject.registerClass({
+         return this._monitor;
+     }
+ 
++    get monitorIdentity() {
++        return this._monitorIdentity;
++    }
++
+     _getBacklights() {
+         return this._monitor.get_monitors()
+             .filter(m => m.get_backlight() && m.is_active())
+@@ -522,14 +583,17 @@ const MonitorBrightnessScale = GObject.registerClass({
+         backlight.brightness = min + ((max - min) * brightness);
+     }
+ 
+-    syncWithBacklight() {
++    syncWithBacklight(autoTarget = -1) {
+         const [backlight] = this._getBacklights();
+ 
+         if (backlight.brightness === this._currentBacklightBrightness)
+             return false;
+         this._currentBacklightBrightness = backlight.brightness;
+ 
+-        this.value = this._getRelativeBrightness(backlight);
++        const level = this._getRelativeBrightness(backlight);
++        this.value = autoTarget >= 0
++            ? Math.clamp(level - autoTarget + 0.5, 0.0, 1.0)
++            : level;
+         return true;
+     }
+ 
+diff --git a/js/ui/status/brightness.js b/js/ui/status/brightness.js
+index bee51155a31eb47e7ae98f7fb8d5f2145a458778..fa0d0eb967efa375b2a74a0539c87aea11c845ed 100644
+--- a/js/ui/status/brightness.js
++++ b/js/ui/status/brightness.js
+@@ -75,18 +75,21 @@ class BrightnessItem extends QuickSlider {
+ 
+     _connectSlider(slider, scale) {
+         slider.disconnectObject(scale);
++        scale.disconnectObject(slider);
++        this._manager.disconnectObject(slider);
+         slider.connectObject('notify::value', () => {
+             if (slider._blockBrightnessAdjust)
+                 return;
+-            scale.value = slider.value;
++            this._manager.setDisplayBrightness(scale, slider.value);
+         }, scale);
+ 
+         const changeBrightness = () => {
+             slider._blockBrightnessAdjust = true;
+-            slider.value = scale.value;
++            slider.value = this._manager.getDisplayBrightness(scale);
+             slider._blockBrightnessAdjust = false;
+         };
+         scale.connectObject('notify::value', changeBrightness, slider);
++        this._manager.connectObject('brightness-changed', changeBrightness, slider);
+         changeBrightness();
+     }
+ });

@@ -1,0 +1,15 @@
+[Unit]
+Description=TB132FU standard OLED brightness interface
+DefaultDependencies=no
+After=systemd-udev-trigger.service
+Before=sysinit.target shutdown.target tb132fu-gnome-native.service systemd-backlight@backlight:tb132fu_oled.service
+Conflicts=shutdown.target
+ConditionPathExists=/sys/class/leds/lcd-backlight
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/sh -ec '[ -d /sys/module/tb132fu_oled_brightness ] || /usr/bin/insmod /usr/lib/modules/%v/extra/tb132fu_oled_brightness.ko'
+ExecStartPost=/usr/bin/test -d /sys/class/backlight/tb132fu_oled
+ExecStop=/usr/bin/rmmod tb132fu_oled_brightness
+RemainAfterExit=yes
+TimeoutStopSec=infinity

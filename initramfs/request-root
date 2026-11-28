@@ -1,0 +1,218 @@
+# Sourced by PID 1 after NORMAL_BOOT admission, before Android or native init.
+# 0: consumed choice with all preflight backing retired; 3: Android fallback
+# after checked retirement; 1: uncertain retirement, retain resources in rescue.
+tb132fu_request_error() {
+    if [ -z "$req_first_error" ]; then
+        req_first_error="phase=$1 result=${2:-1}"
+        printf '%s\n' "$req_first_error" > /run/tb132fu/request-first-error || :
+        printf 'Arch request first_error=%s\n' "$req_first_error" >&2
+        if [ -c /dev/kmsg ]; then
+            printf '<5>TB132FU_ARCH request first_error=%s\n' "$req_first_error" > /dev/kmsg || :
+        fi
+        if [ -c /dev/pmsg0 ]; then
+            printf 'TB132FU_ARCH request first_error=%s\n' "$req_first_error" > /dev/pmsg0 || :
+        fi
+    fi
+}
+
+tb132fu_request_retire_root() {
+    if [ "$req_root_mounted" = 1 ]; then
+        if umount "$req_root"; then
+            req_root_mounted=0
+        else
+            tb132fu_request_error root-unmount "$?"
+            return 1
+        fi
+    fi
+    if [ -n "$req_loop" ]; then
+        if losetup --detach "$req_loop"; then
+            :
+        else
+            tb132fu_request_error loop-detach "$?"
+            return 1
+        fi
+        req_remaining=$(losetup --associated "$req_image") || {
+            tb132fu_request_error loop-retirement-observation "$?"; return 1;
+        }
+        [ -z "$req_remaining" ] || {
+            tb132fu_request_error loop-still-associated; return 1;
+        }
+        req_loop=
+    fi
+}
+
+tb132fu_request_retire() {
+    # Never release the filesystem underneath a retained loop/root reference.
+    tb132fu_request_retire_root || return 1
+    if [ "$req_media_mounted" = 1 ]; then
+        if umount "$req_media"; then
+            req_media_mounted=0
+        else
+            tb132fu_request_error media-unmount "$?"
+            return 1
+        fi
+    fi
+}
+
+tb132fu_request_preflight() {
+    req_directory=$req_media/$REQUEST_REL
+    # No request, wrong/rejected metadata and missing installation stay Android.
+    [ -d "$req_directory" ] && [ ! -L "$req_directory" ] || return 3
+    [ "$(readlink -f "$req_directory")" = "$req_directory" ] || return 3
+    if req_inspected=$(/usr/lib/tb132fu/boot-request inspect "$req_directory" "$req_kernel"); then
+        :
+    else
+        req_result=$?
+        [ "$req_result" = 3 ] || tb132fu_request_error request-inspect "$req_result"
+        return 3
+    fi
+    IFS=' ' read -r req_choice req_generation req_nonce req_extra <<EOF
+$req_inspected
+EOF
+    [ "$req_choice" = arch ] && [ -z "$req_extra" ] || {
+        tb132fu_request_error request-inspect-result; return 3;
+    }
+    req_image=$req_media/$IMAGE_REL
+    [ -f "$req_image" ] && [ ! -L "$req_image" ] &&
+        [ "$(readlink -f "$req_image")" = "$req_image" ] || {
+            tb132fu_request_error root-image-path; return 3;
+        }
+    [ "$(blkid -p -s UUID -o value "$req_image")" = "$ROOT_UUID" ] || {
+        tb132fu_request_error root-image-uuid; return 3;
+    }
+    req_existing=$(losetup --associated "$req_image") || {
+        tb132fu_request_error existing-loop-observation "$?"; return 3;
+    }
+    [ -z "$req_existing" ] || {
+        tb132fu_request_error root-image-already-owned; return 3;
+    }
+    # The qualified loop helper publishes its owned device only on success.
+    # On an unsuccessful attach, observe association before allowing fallback.
+    if req_loop=$(losetup --read-only --find --show "$req_image"); then
+        printf '%s\n' "$req_loop" | grep -Eq '^/dev/loop[0-9]+$' || {
+            tb132fu_request_error unexpected-loop-device; return 1;
+        }
+    else
+        req_attach_result=$?
+        req_loop=
+        req_remaining=$(losetup --associated "$req_image") || {
+            tb132fu_request_error failed-loop-observation "$?"; return 1;
+        }
+        [ -z "$req_remaining" ] || {
+            tb132fu_request_error failed-attach-retained-loop; return 1;
+        }
+        tb132fu_request_error loop-attach "$req_attach_result"
+        return 3
+    fi
+    if mount -i -t ext4 -o ro,noload,nosuid,nodev,noexec "$req_loop" "$req_root"; then
+        req_root_mounted=1
+    else
+        # A failed userspace mount report must not hide a mounted filesystem.
+        tb132fu_request_error root-preflight-mount "$?"
+        if findmnt -rn -M "$req_root" >/dev/null 2>&1; then
+            req_root_mounted=1
+        else
+            req_observation=$?
+            [ "$req_observation" = 1 ] || return 1
+        fi
+        return 3
+    fi
+    [ -f "$req_root/usr/lib/systemd/systemd" ] &&
+        [ ! -L "$req_root/usr/lib/systemd/systemd" ] &&
+        [ "$(cat "$req_root/etc/hostname")" = tb132fu-arch ] || {
+            tb132fu_request_error root-preflight-contents; return 3;
+        }
+    # access(X_OK), including shell -x, rejects a valid executable on the
+    # intentional noexec preflight mount. Inspect inode mode without executing.
+    req_exec_mode=$(stat -c '%f' "$req_root/usr/lib/systemd/systemd") || {
+        tb132fu_request_error root-preflight-mode "$?"; return 3;
+    }
+    case "$req_exec_mode" in ''|*[!0-9a-fA-F]*)
+        tb132fu_request_error root-preflight-mode; return 3 ;; esac
+    [ "${#req_exec_mode}" -le 8 ] && [ "$((0x$req_exec_mode & 0111))" -ne 0 ] || {
+        tb132fu_request_error root-preflight-not-executable; return 3;
+    }
+    tb132fu_request_retire_root || return 1
+    # No readonly image/loop owner remains before making the choice durable.
+    mount -i -o remount,rw,nosuid,nodev,noexec "$req_media" || {
+        tb132fu_request_error media-write-admission "$?"; return 3;
+    }
+    if req_consumed=$(/usr/lib/tb132fu/boot-request consume "$req_directory" "$req_kernel" "$req_nonce"); then
+        :
+    else
+        tb132fu_request_error request-consume "$?"
+        return 3
+    fi
+    [ "$req_consumed" = "$req_inspected" ] || {
+        tb132fu_request_error request-changed-during-preflight; return 3;
+    }
+    # The bounded C backend has already validated all fields. Read, never eval.
+    IFS=' ' read -r req_choice req_generation req_nonce req_extra <<EOF
+$req_consumed
+EOF
+    [ "$req_choice" = arch ] && [ -z "$req_extra" ] || {
+        tb132fu_request_error request-result; return 3;
+    }
+    TB132FU_BOOT_SOURCE=oneshot
+    TB132FU_BOOT_GENERATION=$req_generation
+    TB132FU_BOOT_NONCE=$req_nonce
+    TB132FU_NATIVE_MEDIA=$req_uuid
+    export TB132FU_BOOT_SOURCE TB132FU_BOOT_GENERATION TB132FU_BOOT_NONCE
+}
+
+tb132fu_try_root_request() {
+    [ "$#" = 1 ] && [ "$$" = 1 ] && [ "$(id -u)" = 0 ] || return 1
+    req_kernel=$1
+    printf '%s\n' "$req_kernel" | grep -Eq '^[0-9a-f]{64}$' || return 1
+    . /usr/lib/tb132fu/root-layout
+    req_device=
+    req_uuid=
+    req_first_error=
+    req_loop=
+    req_image=
+    req_media_mounted=0
+    req_root_mounted=0
+    req_area=/run/tb132fu/request-preflight
+    req_media=$req_area/media
+    req_root=$req_area/root
+    [ ! -e "$req_area" ] && [ ! -L "$req_area" ] || return 1
+    mkdir -m 700 "$req_area" || return 1
+    mkdir "$req_media" "$req_root" || return 1
+    # Initial supported layout: one exFAT partition on the fitted physical SD
+    # host. Never inspect UFS, Android data, USB storage or an arbitrary path.
+    for req_part in /sys/class/block/mmcblk*p*; do
+        [ -e "$req_part/partition" ] || continue
+        req_parent=$(dirname "$(readlink -f "$req_part")")
+        case "$req_parent" in /sys/devices/platform/11240000.mmc/mmc_host/*/*/block/mmcblk*) ;; *) continue ;; esac
+        [ "$(cat "$req_parent/device/type")" = SD ] || continue
+        req_candidate=/dev/${req_part##*/}
+        [ -b "$req_candidate" ] || continue
+        [ "$(blkid -p -s TYPE -o value "$req_candidate" 2>/dev/null)" = exfat ] || continue
+        if [ -n "$req_device" ]; then
+            tb132fu_request_error ambiguous-removable-partitions
+            return 3
+        fi
+        req_device=$req_candidate
+    done
+    [ -n "$req_device" ] || return 3
+    req_uuid=$(blkid -p -s UUID -o value "$req_device") || return 3
+    printf '%s\n' "$req_uuid" | grep -Eq '^[A-F0-9]{4}-[A-F0-9]{4}$' || return 3
+    if mount -i -t exfat -o ro,nosuid,nodev,noexec "$req_device" "$req_media"; then
+        req_media_mounted=1
+        if tb132fu_request_preflight; then req_result=0; else req_result=$?; fi
+    else
+        tb132fu_request_error media-mount "$?"
+        if findmnt -rn -M "$req_media" >/dev/null 2>&1; then
+            req_media_mounted=1
+        else
+            req_observation=$?
+            [ "$req_observation" = 1 ] || return 1
+        fi
+        req_result=3
+    fi
+    # A known failed inverse must retain its actual suppliers; do not retry it
+    # blindly, turn it into Android success or detach an unknown loop device.
+    [ "$req_result" != 1 ] || return 1
+    tb132fu_request_retire || return 1
+    return "$req_result"
+}

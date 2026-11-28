@@ -1,0 +1,14 @@
+[Unit]
+Description=Shared SD Card
+DefaultDependencies=no
+Requires=tb132fu-shared-storage.service
+After=local-fs.target tb132fu-shared-storage.service
+Before=umount.target
+Conflicts=umount.target
+
+[Mount]
+What=/run/initramfs/backing/media/Shared
+Where=/media/SharedSD
+Type=none
+Options=bind,nosuid,nodev,noexec,x-gvfs-hide
+TimeoutSec=10

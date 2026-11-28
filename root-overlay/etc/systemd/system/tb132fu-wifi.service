@@ -1,0 +1,16 @@
+[Unit]
+Description=TB132FU native MT6893 Wi-Fi firmware and calibration
+After=systemd-udevd.service
+Before=NetworkManager.service
+ConditionPathExists=/var/lib/tb132fu/board-calibration/WIFI
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/tb132fu/wifi-control start
+ExecStop=/usr/lib/tb132fu/wifi-control stop
+TimeoutStartSec=45
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=multi-user.target

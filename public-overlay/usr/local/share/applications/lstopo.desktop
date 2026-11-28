@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Hardware Locality lstopo
+Exec=lstopo
+NoDisplay=true
+Hidden=true

@@ -1,0 +1,292 @@
+#!/usr/bin/python3
+"""Own the fitted board's preparation around systemd's ordinary suspend.
+
+GNOME owns screen/lock transitions and logind owns the sleep transaction. This
+adapter joins asynchronous peripheral work, parks the native Wi-Fi function,
+and restores its suppliers. It never resets a device or changes radio intent.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import re
+import subprocess
+import sys
+import time
+
+PARAMS = '/sys/module/cpuidle_psci/parameters/'
+STATE = Path('/run/tb132fu-system-sleep/state.json')
+
+
+def fields(raw):
+    result = {}
+    for token in raw.split():
+        key, value = token.split('=', 1)
+        if key in result:
+            raise ValueError('Duplicate native field: ' + key)
+        result[key] = int(value, 0)
+    return result
+
+
+class IO:
+    def read(self, path):
+        return Path(path).read_text().strip()
+
+    def write(self, path, value):
+        with Path(path).open('w') as output:
+            output.write(value + '\n')
+
+    def command(self, argv, timeout=6):
+        result = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        if result.returncode:
+            raise RuntimeError(repr(argv) + ': ' + result.stderr.strip())
+        return result.stdout.strip()
+
+    def publish(self, state):
+        temporary = STATE.with_suffix('.new')
+        with temporary.open('w') as output:
+            os.fchmod(output.fileno(), 0o600)
+            json.dump(state, output)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(STATE)
+
+    def user(self, uid, argv):
+        username = pwd.getpwuid(uid).pw_name
+        return self.command(['runuser', '-u', username, '--', 'env',
+                             'XDG_RUNTIME_DIR=/run/user/' + str(uid),
+                             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' + str(uid) + '/bus',
+                             *argv])
+
+    def pcm_handles(self):
+        result = []
+        for entry in Path('/proc').glob('[0-9]*/fd/*'):
+            try:
+                target = os.readlink(entry)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            if target.startswith('/dev/snd/pcm'):
+                result.append((str(entry), target))
+        return result
+
+    def udc_states(self):
+        return [self.read(str(p) + '/state') for p in Path('/sys/class/udc').iterdir()]
+
+    now = staticmethod(time.monotonic)
+    sleep = staticmethod(time.sleep)
+
+
+def unit_state(io, name):
+    return io.command(['systemctl', 'show', name, '-p', 'ActiveState', '--value'])
+
+
+def audio_nodes(io, uid, kind):
+    nodes = json.loads(io.user(uid, ['pactl', '--format=json', 'list', kind + 's']))
+    prefix = 'alsa_output.' if kind == 'sink' else 'alsa_input.'
+    return [node for node in nodes if node['name'].startswith(prefix)]
+
+
+def audio_server(io, uid):
+    pid = int(io.user(uid, ['systemctl', '--user', 'show', 'pipewire-pulse.service',
+                           '-p', 'MainPID', '--value']))
+    if pid <= 0:
+        raise RuntimeError('Native PipeWire Pulse owner is not running')
+    # PID plus start time identifies the actual server, including PID reuse.
+    start = io.read('/proc/' + str(pid) + '/stat').rsplit(')', 1)[1].split()[19]
+    return dict(pid=pid, start=start)
+
+
+def require_retired(io):
+    policy = fields(io.read(PARAMS + 'fitted_system_s2idle_policy'))
+    if policy['active'] or policy['error']:
+        raise RuntimeError('SYSTEM owner has not retired: ' + repr(policy))
+    complete = fields(io.read(PARAMS + 'fitted_system_s2idle_last_complete'))
+    owner = fields(io.read(PARAMS + 'fitted_system_s2idle_status'))
+    guard = fields(io.read('/proc/tb132fu_camera_native_guard').splitlines()[0])
+    if (complete['current_terminal_error'] or guard['error'] or owner['active'] or
+            owner['participating'] or (owner['generation'] and not owner['drained'])):
+        raise RuntimeError('Native provider inverse is quarantined')
+
+
+def prepare(io, state):
+    require_retired(io)
+    if fields(io.read(PARAMS + 'fitted_system_s2idle_policy'))['enabled']:
+        raise RuntimeError('Another SYSTEM policy already owns preparation')
+    if io.read(PARAMS + 'fitted_system_s2idle_normal_guard') != '0':
+        raise RuntimeError('Private diagnostic guard must remain off')
+    if io.read(PARAMS + 'fitted_system_s2idle_trial') != '0':
+        raise RuntimeError('Another manual PM owner exists')
+    normal = json.loads(io.command(['/usr/lib/tb132fu/normal-power-init', 'status']))
+    if normal.get('owned') is not True or normal.get('stage') != 'configured':
+        raise RuntimeError('Normal native power initialization is not ready')
+    preparing = io.command(['busctl', 'get-property', 'org.freedesktop.login1',
+                            '/org/freedesktop/login1', 'org.freedesktop.login1.Manager',
+                            'PreparingForSleep'])
+    if preparing != 'b true':
+        raise RuntimeError('Preparation requires an actual logind sleep request')
+    if io.udc_states() != ['not attached']:
+        raise RuntimeError('Disconnect the USB diagnostic host before system sleep')
+    session = io.command(['loginctl', 'show-seat', 'seat0', '-p', 'ActiveSession', '--value'])
+    uid = int(io.command(['loginctl', 'show-session', session, '-p', 'User', '--value']))
+    state.update(uid=uid, wifi_was_active=unit_state(io, 'tb132fu-wifi.service') == 'active')
+    io.publish(state)
+
+    # logind has already awaited GNOME/NetworkManager delay inhibitors. GNOME
+    # blanks the panel; join the real CTN INFO reply before freezing workers.
+    deadline = io.now() + 8
+    while True:
+        pen = fields(io.read('/sys/class/misc/ctn730/native_state'))
+        report = fields(io.read('/sys/class/misc/ctn730/report_state'))
+        if pen['error'] or pen['inverse_error']:
+            raise RuntimeError('Pen operation has an unresolved error')
+        if (pen['display_known'] == pen['display_blank'] == 1 and
+                report['parked'] == 1 and pen['pending'] == -1 and
+                io.read('/sys/bus/i2c/devices/15-0028/power/wakeup_active') == '0'):
+            break
+        if io.now() >= deadline:
+            raise RuntimeError('Display/pen preparation did not finish')
+        io.sleep(.05)
+
+    # Preserve NetworkManager's enabled preference. Its normal sleep handler
+    # has disconnected networks; stop only our board's native station owner.
+    if state['wifi_was_active']:
+        network = io.command(['busctl', 'get-property', 'org.freedesktop.NetworkManager',
+                              '/org/freedesktop/NetworkManager', 'org.freedesktop.NetworkManager',
+                              'State'])
+        if network != 'u 10':  # NM_STATE_ASLEEP, after its delay inhibitor.
+            raise RuntimeError('NetworkManager has not finished sleep preparation')
+        state['wifi_stop_attempted'] = True
+        io.publish(state)
+        io.command(['systemctl', 'stop', 'tb132fu-wifi.service'], timeout=50)
+        if unit_state(io, 'tb132fu-wifi.service') != 'inactive':
+            raise RuntimeError('Native Wi-Fi owner did not stop')
+
+    # Pause native ALSA nodes through their owner; retain client streams and
+    # volume/mute settings. No raw ALSA takeover or forced supplier teardown.
+    for kind in ('sink', 'source'):
+        for node in audio_nodes(io, uid, kind):
+            if node['state'] == 'SUSPENDED':
+                continue
+            if 'audio_server' not in state:
+                state['audio_server'] = audio_server(io, uid)
+            hold = dict(kind=kind, name=node['name'], index=node['index'])
+            state['audio_holds'].append(hold)
+            io.publish(state)  # Attempt ownership precedes the control call.
+            io.user(uid, ['pactl', 'suspend-' + kind, node['name'], 'true'])
+    deadline = io.now() + 12
+    while io.pcm_handles():
+        if io.now() >= deadline:
+            raise RuntimeError('Native audio still owns PCM handles')
+        io.sleep(.1)
+    io.sleep(2.2)  # Qualified CS35L43 delayed idle/hibernate work.
+    if io.pcm_handles():
+        raise RuntimeError('An audio client restarted during preparation')
+    state['system_claimed'] = True
+    io.publish(state)
+    io.write(PARAMS + 'fitted_system_s2idle_policy', 'auto')
+    policy = fields(io.read(PARAMS + 'fitted_system_s2idle_policy'))
+    if policy['enabled'] != 1 or policy['active'] or policy['error']:
+        raise RuntimeError('SYSTEM policy did not admit preparation')
+    state['stage'] = 'prepared'
+    io.publish(state)
+
+
+def restore(io, state):
+    require_retired(io)
+    if state.get('system_claimed'):
+        io.write(PARAMS + 'fitted_system_s2idle_policy', '0')
+        if fields(io.read(PARAMS + 'fitted_system_s2idle_policy'))['enabled']:
+            raise RuntimeError('SYSTEM eligibility did not retire')
+        state['system_claimed'] = False
+        io.publish(state)
+    errors = []
+    if state.get('wifi_stop_attempted'):
+        try:
+            current = unit_state(io, 'tb132fu-wifi.service')
+            if current not in ('inactive', 'active'):
+                raise RuntimeError('Wi-Fi transition still owns its suppliers: ' + current)
+            io.command(['systemctl', 'start', 'tb132fu-wifi.service'], timeout=50)
+            if unit_state(io, 'tb132fu-wifi.service') != 'active':
+                raise RuntimeError('Native Wi-Fi owner did not restart')
+            state['wifi_stop_attempted'] = False
+            io.publish(state)
+        except Exception as error:
+            errors.append('Wi-Fi: ' + repr(error))
+    if state.get('audio_holds'):
+        try:
+            uid = state['uid']
+            if audio_server(io, uid) == state['audio_server']:
+                for hold in list(state['audio_holds']):
+                    try:
+                        nodes = audio_nodes(io, uid, hold['kind'])
+                        if any(n['name'] == hold['name'] and n['index'] == hold['index'] for n in nodes):
+                            io.user(uid, ['pactl', 'suspend-' + hold['kind'], hold['name'], 'false'])
+                        state['audio_holds'].remove(hold)
+                        io.publish(state)
+                    except Exception as error:
+                        errors.append(hold['name'] + ': ' + repr(error))
+            else:
+                # Old server/node ownership ended. Do not change a replacement.
+                state['audio_holds'] = []
+                io.publish(state)
+        except Exception as error:
+            errors.append('audio: ' + repr(error))
+    if errors:
+        raise RuntimeError('; '.join(errors))
+    state['stage'] = 'retired'
+    io.publish(state)
+
+
+def main():
+    if os.geteuid() != 0 or sys.argv[1:] not in (['start'], ['stop']):
+        raise SystemExit('Usage as root: system-sleep-init start|stop')
+    from boot_context import native_operation_allowed
+    if b'lenovo,tb132fu\0' not in Path('/proc/device-tree/compatible').read_bytes():
+        raise SystemExit('Not the native TB132FU root')
+    STATE.parent.mkdir(mode=0o700, exist_ok=True)
+    with (STATE.parent / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        io = IO()
+        boot = io.read('/proc/sys/kernel/random/boot_id')
+        state = json.loads(STATE.read_text()) if STATE.exists() else None
+        if state is not None and state['boot_id'] != boot:
+            raise RuntimeError('Stale sleep owner from another boot')
+        if sys.argv[1] == 'start':
+            if not native_operation_allowed('start', False):
+                raise RuntimeError('Native handoff required for new sleep work')
+            if state and state['stage'] != 'retired':
+                raise RuntimeError('An earlier sleep transaction is still owned')
+            invocation = os.environ.get('INVOCATION_ID', '')
+            if not re.fullmatch('[0-9a-f]{32}', invocation):
+                raise RuntimeError('Start through the actual systemd suspend unit')
+            if state and state['first_error']:
+                previous = STATE.parent / ('first-error-' + state['invocation'] + '.json')
+                if not previous.exists():
+                    previous.write_text(json.dumps(state) + '\n')
+            state = dict(boot_id=boot, invocation=invocation, stage='starting', first_error=None,
+                         wifi_stop_attempted=False, audio_holds=[], system_claimed=False)
+            io.publish(state)
+        elif state is None or state['stage'] == 'retired':
+            return
+        elif os.environ.get('INVOCATION_ID') not in (None, state['invocation']):
+            raise RuntimeError('Another suspend invocation owns restoration')
+        elif not native_operation_allowed('stop', True):
+            raise RuntimeError('Native retirement environment unavailable')
+        try:
+            (prepare if sys.argv[1] == 'start' else restore)(io, state)
+        except Exception as error:
+            if not state['first_error']:
+                state['first_error'] = repr(error)
+            state['stage'] = 'needs-restoration'
+            io.publish(state)
+            print(json.dumps(dict(action=sys.argv[1], first_error=state['first_error'],
+                                  error=repr(error), providers_retained=True)), file=sys.stderr)
+            raise
+        print(json.dumps(dict(action=sys.argv[1], stage=state['stage'],
+                              boot_id=boot, first_error=state['first_error'])), flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,47 @@
+#!/usr/lib/tb132fu/busybox sh
+# systemd v262 executes /shutdown after moving this tmpfs to / and old root to
+# /oldroot. Retire root -> its single owned loop -> the retained media mount.
+set -eu
+PATH=/usr/bin:/usr/lib/tb132fu/bin
+export PATH
+failure() {
+    printf 'ARCH SHUTDOWN first_error=%s; retaining backing; no reset\n' "$*" >&2
+    while :; do
+        if [ -c /dev/ttyGS0 ]; then
+            setsid /usr/lib/tb132fu/bin/cttyhack /usr/lib/tb132fu/bin/sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1 || :
+        else
+            sleep 1
+        fi
+    done
+}
+verb=${1:-}
+case "$verb" in reboot|poweroff|halt) ;; *) failure unexpected-shutdown-verb ;; esac
+[ -f /state/loop ] || failure missing-owner
+loop=$(cat /state/loop)
+case "$loop" in /dev/loop[0-9]*) ;; *) failure invalid-loop-owner ;; esac
+name=${loop#/dev/}
+case "$name" in *[!a-z0-9]*) failure invalid-loop-name ;; esac
+sync
+umount --recursive /oldroot || failure old-root-busy
+if [ -e "/sys/class/block/$name/loop/backing_file" ]; then
+    [ "$(blkid -p -s UUID -o value "$loop")" = "$(cat /state/root-uuid)" ] || failure wrong-loop-image
+    losetup -d "$loop" || failure loop-detach
+    [ ! -e "/sys/class/block/$name/loop/backing_file" ] || failure loop-still-attached
+fi
+if mountpoint -q /backing/media; then
+    [ "$(findmnt -n -o UUID --target /backing/media)" = "$(cat /state/media-uuid)" ] || failure wrong-media-mount
+    sync
+    umount /backing/media || failure media-still-busy
+fi
+sync
+printf 'ARCH SHUTDOWN owned root, loop and media retired; requested=%s\n' "$verb"
+# This is the user's requested normal shutdown, never an error-recovery reset.
+if [ "$verb" = reboot ] && [ -f /run/systemd/reboot-param ]; then
+    target=$(cat /run/systemd/reboot-param)
+    case "$target" in
+        bootloader) exec /usr/lib/tb132fu/bootloader-restart --bootloader ;;
+        '') ;;
+        *) failure unsupported-explicit-reboot-target ;;
+    esac
+fi
+exec "$verb" -f

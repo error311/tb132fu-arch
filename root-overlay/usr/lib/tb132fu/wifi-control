@@ -1,0 +1,81 @@
+#!/usr/bin/python3
+"""Native owner for the fitted MT6893 Wi-Fi control interface.
+
+Keep providers loaded for this boot. A failed operation does not unload modules,
+release uncertain backing, retry power cycles or reset the tablet.
+"""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+DEVICE = Path('/dev/wmtWifi')
+STATE = Path('/run/tb132fu/wifi-state.json')
+CALIBRATION = Path('/var/lib/tb132fu/board-calibration/WIFI')
+MODULES = ('conninfra', 'connfem', 'bluetooth', 'btif_drv', 'bt_drv_6893',
+           'wmt_chrdev_wifi', 'wlan_drv_gen4m')
+
+
+def save(phase, **details):
+    STATE.parent.mkdir(parents=True, exist_ok=True)
+    data = dict(phase=phase, boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                time=time.time(), **details)
+    temporary = STATE.with_suffix('.tmp')
+    with temporary.open('w') as output:
+        json.dump(data, output)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+    temporary.replace(STATE)
+
+
+def write_control(payload):
+    if not stat.S_ISCHR(DEVICE.stat().st_mode):
+        raise RuntimeError('Wi-Fi control endpoint is not a character device')
+    fd = os.open(DEVICE, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        count = os.write(fd, payload)
+        if count != len(payload):
+            raise RuntimeError(f'Incomplete Wi-Fi operation: {count}/{len(payload)}')
+    finally:
+        os.close(fd)
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ('start', 'stop'):
+        raise SystemExit('Usage as root: wifi-control start|stop')
+    operation = sys.argv[1]
+    save('begin', operation=operation)
+    try:
+        if operation == 'start':
+            profile = Path('/etc/tb132fu/install-profile')
+            if profile.exists() and profile.read_text().strip() == 'TB132FU_CLEAN_FIRST_USER_V1':
+                from calibration import require_ready
+                require_ready()
+            data = CALIBRATION.read_bytes()
+            if len(data) not in (6144, 6146):
+                raise RuntimeError(f'Unexpected fitted Wi-Fi calibration size: {len(data)}')
+            for module in MODULES:
+                subprocess.run(['modprobe', module], check=True)
+            # Lenovo wlan_assistant VA20ec..214c validates one 6144-byte record.
+            # The two trailing bytes in the nvdata file are not part of that read.
+            write_control(b'WR-BUF:NVRAM' + data[:6144])
+            # Power the station; NetworkManager owns native interface/P2P setup.
+            write_control(b'1')
+            if not Path('/sys/class/net/wlan0').exists():
+                raise RuntimeError('Station operation returned without wlan0')
+            save('station-ready', calibration_bytes=6144)
+        else:
+            if DEVICE.exists():
+                write_control(b'0')
+            save('off-request-complete', hardware_low_power_qualification=False)
+    except Exception as error:
+        save('first-error', operation=operation, error=repr(error), providers_retained=True)
+        raise
+
+
+if __name__ == '__main__':
+    main()

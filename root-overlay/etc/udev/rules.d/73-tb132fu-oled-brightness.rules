@@ -1,0 +1,4 @@
+# Publish the brightness interface when its existing OLED supplier is ready.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="lcd-backlight", TAG+="systemd", ENV{SYSTEMD_WANTS}+="tb132fu-oled-brightness.service"
+# Retain the user's dim setting rather than applying the generic 5% clamp.
+SUBSYSTEM=="backlight", KERNEL=="tb132fu_oled", ENV{ID_BACKLIGHT_CLAMP}="0"

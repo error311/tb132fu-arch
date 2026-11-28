@@ -1,0 +1,245 @@
+#!/usr/bin/python3
+"""Native equivalent of K1's ordinary MM/display/UFS setup, with an inverse."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+DISPLAY = '/sys/module/mediatek_drm_v1/parameters/fitted_command_idle'
+MDP = '/sys/module/mtk_iommu/parameters/fitted_mdp_power_idle'
+MM = '/sys/devices/platform/10012000.dvfsrc'
+UFS = '/sys/bus/platform/devices/11270000.ufshci'
+FLAGS = '/sys/module/ufs_mediatek/parameters/'
+CPU = '/sys/module/cpuidle_psci/parameters/'
+RUNTIME = Path('/run/tb132fu-normal-power')
+
+
+def fields(raw):
+    out = {}
+    for item in raw.split():
+        key, value = item.split('=', 1)
+        if key in out:
+            raise ValueError('duplicate power field: ' + key)
+        out[key] = int(value, 0)
+    return out
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def display(io):
+    row = fields(io.read(DISPLAY))
+    require(all(k in row for k in ('enabled', 'requested', 'crtc_enabled', 'first_config')) and
+            row.get('version') == row.get('ready') == 1 and
+            all(row.get(k) == 0 for k in ('error', 'inverse_error', 'failed_packet')),
+            'display provider unavailable/failed: ' + str(row))
+    return row
+
+
+def off(io):
+    io.write(DISPLAY, '0')
+    row = display(io)
+    require(row.get('requested') == row.get('enabled') == 0,
+            'display idle inverse incomplete: ' + str(row))
+
+
+def capture(io):
+    row = display(io)
+    require(row.get('requested') == row.get('enabled') == 0,
+            'another display-idle policy is active')
+    nodes = io.nodes()
+    wlun = [p for p in nodes if p.endswith(':49488')]
+    require(len(nodes) == 6 and len(wlun) == 1, 'unexpected fitted UFS topology')
+    require(io.read(UFS + '/rpm_lvl') == '1' and io.read(UFS + '/spm_lvl') == '3',
+            'unexpected fitted UFS power levels')
+    return dict(mm=io.read(MM + '/power/control'), step=io.read(MM + '/mm_max_step'),
+                mdp=io.read(MDP), wlun=wlun[0],
+                nodes={p: dict(control=io.read(p + '/power/control'),
+                              delay=io.read(p + '/power/autosuspend_delay_ms'))
+                       for p in nodes},
+                host=io.read(UFS + '/power/control'),
+                flags={n: io.read(FLAGS + n) for n in
+                       ('fitted_runtime_link_idle', 'fitted_runtime_host_idle')})
+
+
+def configured(io, saved):
+    row = display(io)
+    require(row.get('requested') == 1, 'display idle request missing')
+    require(io.read(MDP) == '1' and io.read(MM + '/power/control') == 'auto' and
+            io.read(MM + '/mm_max_step') == '1', 'MM policy mismatch')
+    require(all(io.read(FLAGS + n) == 'Y' for n in saved['flags']), 'UFS idle flags missing')
+    require(io.read(UFS + '/power/control') == 'auto', 'UFS host policy mismatch')
+    for p in saved['nodes']:
+        require(io.read(p + '/power/control') == 'auto', 'UFS child policy mismatch')
+        if p != saved['wlun']:
+            require(io.read(p + '/power/autosuspend_delay_ms') == '15', 'UFS delay mismatch')
+
+
+def apply(io, saved):
+    off(io)
+    io.write(MM + '/power/control', 'on')
+    io.write(MM + '/mm_max_step', '1')
+    io.write(MDP, '1')
+    io.write(MM + '/power/control', 'auto')
+    try:
+        io.write(DISPLAY, '1')
+    except OSError as error:
+        # Only the source-defined not-yet-configured CRTC refusal may defer.
+        try:
+            row = display(io)
+        except BaseException as observation:
+            raise RuntimeError(f'{error}; display readback: {observation}') from error
+        if error.errno != 11 or (row.get('crtc_enabled') and row.get('first_config')):
+            raise
+    row = display(io)
+    require(row.get('requested') == 1, 'display request was not published')
+    for n in saved['flags']:
+        io.write(FLAGS + n, 'Y')
+    for p in saved['nodes']:
+        if p != saved['wlun']:
+            io.write(p + '/power/autosuspend_delay_ms', '15')
+            io.write(p + '/power/control', 'auto')
+    io.write(saved['wlun'] + '/power/control', 'auto')
+    io.write(UFS + '/power/control', 'auto')
+    configured(io, saved)
+
+
+def restore(io, saved):
+    failures = []
+    # UFS is independent of display. Complete its parent-before-child inverse
+    # before revoking entry permission; a failed group retains its prerequisites.
+    try:
+        io.write(UFS + '/power/control', 'on')
+        io.write(saved['wlun'] + '/power/control', 'on')
+        for p in saved['nodes']:
+            io.write(p + '/power/control', 'on')
+        require(all(io.read(p + '/power/runtime_status') == 'active'
+                    for p in [UFS] + list(saved['nodes'])), 'UFS inverse not active')
+        for n, value in saved['flags'].items():
+            io.write(FLAGS + n, value)
+            require(io.read(FLAGS + n) == value, 'UFS flag inverse mismatch')
+        for p, before in saved['nodes'].items():
+            io.write(p + '/power/autosuspend_delay_ms', before['delay'])
+            io.write(p + '/power/control', before['control'])
+        io.write(UFS + '/power/control', saved['host'])
+        require(io.read(UFS + '/power/control') == saved['host'] and
+                all(io.read(p + '/power/control') == v['control'] and
+                    io.read(p + '/power/autosuspend_delay_ms') == v['delay']
+                    for p, v in saved['nodes'].items()), 'UFS policy inverse mismatch')
+    except BaseException as error:
+        failures.append('UFS: ' + repr(error))
+    try:
+        off(io)
+        io.write(MM + '/power/control', 'on')
+        io.write(MDP, saved['mdp'])
+        io.write(MM + '/mm_max_step', saved['step'])
+        io.write(MM + '/power/control', saved['mm'])
+        require(io.read(MDP) == saved['mdp'] and
+                io.read(MM + '/mm_max_step') == saved['step'] and
+                io.read(MM + '/power/control') == saved['mm'], 'MM policy inverse mismatch')
+    except BaseException as error:
+        failures.append('display/MM: ' + repr(error))
+    require(not failures, 'power inverse incomplete; retained resources: ' + '; '.join(failures))
+
+
+class Sysfs:
+    def read(self, name):
+        return Path(name).read_text().strip()
+
+    def write(self, name, value):
+        try:
+            print(json.dumps(dict(native_power_control=name, value=value)), flush=True)
+        except OSError:
+            pass
+        data = (value + '\n').encode()
+        fd = os.open(name, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            if os.write(fd, data) != len(data):
+                raise OSError('incomplete native power write')
+        finally:
+            os.close(fd)
+
+    def nodes(self):
+        host = Path(UFS).resolve()
+        return sorted(str(p.resolve()) for p in Path('/sys/bus/scsi/devices').iterdir()
+                      if all(c in '0123456789:' for c in p.name) and
+                      p.resolve().is_relative_to(host))
+
+
+def publish(data):
+    path = RUNTIME / 'state.json'
+    temp = path.with_name(path.name + '.new-' + str(os.getpid()))
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as output:
+        json.dump(data, output)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temp, path)
+
+
+def main():
+    require(len(sys.argv) == 2 and sys.argv[1] in ('start', 'stop', 'status'),
+            'Usage: normal-power-init start|stop|status')
+    require(os.geteuid() == 0 and b'lenovo,tb132fu\0' in
+            Path('/proc/device-tree/compatible').read_bytes(), 'fitted root required')
+    from boot_context import native_operation_allowed
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    with (RUNTIME / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path = RUNTIME / 'state.json'
+        state = json.loads(path.read_text()) if path.exists() else {}
+        owned = (state.get('boot_id') == boot and state.get('helper_sha256') == digest
+                 and state.get('owned') is True)
+        require(native_operation_allowed(sys.argv[1], owned), 'native Arch required')
+        io = Sysfs()
+        command = sys.argv[1]
+        if command == 'status':
+            if owned and state.get('stage') == 'configured':
+                configured(io, state['prior'])
+            print(json.dumps(dict(boot_id=boot, owned=owned, stage=state.get('stage'))), flush=True)
+            return
+        if command == 'start' and owned and state.get('stage') == 'configured':
+            configured(io, state['prior'])
+            return
+        require(fields(io.read(CPU + 'fitted_cpu_idle_background')).get('enabled') == 0,
+                'stop the owned CPU idle service before changing prerequisites')
+        require(fields(io.read(CPU + 'fitted_system_s2idle_policy')).get('enabled') == 0,
+                'system suspend policy must be OFF during prerequisite changes')
+        if command == 'stop':
+            require(owned, 'no owned power state to retire')
+            restore(io, state['prior'])
+            state.update(owned=False, stage='retired')
+            publish(state)
+        else:
+            require(not owned, 'incomplete prior power operation; retire it first')
+            saved = capture(io)
+            state = dict(boot_id=boot, helper_sha256=digest, owned=True,
+                         stage='starting', prior=saved)
+            publish(state)  # Ownership is durable before the first mutation.
+            try:
+                apply(io, saved)
+                state['stage'] = 'configured'
+                publish(state)
+            except BaseException as first:
+                try:
+                    restore(io, saved)
+                    state.update(owned=False, stage='failed-retired', first_error=repr(first))
+                    publish(state)
+                except BaseException as inverse:
+                    raise RuntimeError(f'{first}; inverse/publication: {inverse}') from first
+                raise
+        try:
+            print(json.dumps(state), flush=True)
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    main()

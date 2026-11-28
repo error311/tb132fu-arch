@@ -1,0 +1,22 @@
+[Unit]
+Description=Read fitted tablet radio calibration without modifying NVDATA
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=sysinit.target systemd-udevd.service systemd-udev-trigger.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecCondition=/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+ExecStart=/usr/bin/python3 /usr/lib/tb132fu/calibration.py start
+RuntimeDirectory=tb132fu-calibration
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+PrivateMounts=yes
+UMask=0077
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
+Restart=no
+
+[Install]
+WantedBy=sysinit.target

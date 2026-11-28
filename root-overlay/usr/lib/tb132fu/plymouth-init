@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+"""Retire the native splash before root unmount and the kernel shutdown path."""
+from pathlib import Path
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import time
+
+
+def process(pid):
+    path = Path('/proc') / str(pid)
+    try:
+        return (path / 'stat').read_text().rsplit(')', 1)[1].split()[19]
+    except FileNotFoundError:
+        return None
+
+
+def start(mode):
+    if mode not in ('boot', 'shutdown', 'reboot'):
+        raise ValueError('invalid splash mode')
+    # The fitted OLED needs a KMS refresh after CPU-written dumb-buffer
+    # updates. This is Plymouth's existing redraw policy, scoped to the
+    # application; the LK/kernel command line and common binary are unchanged.
+    command_line = Path('/proc/cmdline').read_text().strip()
+    command_line += ' plymouth.set-mode-on-redraws'
+    args = ['/usr/bin/plymouthd', '--mode=' + mode,
+            '--pid-file=/run/plymouth/pid', '--attach-to-session',
+            '--graphical-boot', '--tty=/dev/tty1',
+            '--kernel-command-line=' + command_line]
+    os.execv(args[0], args)
+
+
+def finish():
+    ping = subprocess.run(['/usr/bin/plymouth', '--ping'], capture_output=True, timeout=5)
+    record = Path('/run/plymouth/pid')
+    if ping.returncode:
+        if record.exists():
+            pid = int(record.read_text())
+            if process(pid) and (Path('/proc') / str(pid) / 'comm').read_text().strip() == 'plymouthd':
+                raise RuntimeError('splash process remains without its control endpoint')
+        return
+    if record.is_symlink() or record.stat().st_uid != 0:
+        raise RuntimeError('unexpected splash PID record')
+    pid = int(record.read_text())
+    stamp = process(pid)
+    executable = Path('/proc') / str(pid) / 'exe'
+    if stamp is None or hashlib.sha256(executable.read_bytes()).digest() != hashlib.sha256(Path('/usr/bin/plymouthd').read_bytes()).digest():
+        raise RuntimeError('splash process identity differs')
+    # Explicit quit follows the tested boot-splash inverse. In contrast to
+    # SIGTERM in reboot/shutdown mode, it does not fork a persistent DRM-fd
+    # escrow process into the final storage/kernel shutdown phase.
+    subprocess.run(['/usr/bin/plymouth', 'quit', '--retain-splash'], check=True, timeout=10)
+    deadline = time.monotonic() + 5
+    while process(pid) == stamp:
+        if time.monotonic() >= deadline:
+            raise RuntimeError('splash process retirement not observed')
+        time.sleep(.02)
+    print(json.dumps({'splash_pid': pid, 'retired': True, 'persistent_escrow_requested': False}), flush=True)
+
+
+def main():
+    from boot_context import native_context
+    if os.geteuid() != 0 or native_context() is None:
+        raise RuntimeError('native Arch context required')
+    if sys.argv[1:] == ['check']:
+        return
+    if len(sys.argv) == 3 and sys.argv[1] == 'start':
+        start(sys.argv[2])
+        return
+    if sys.argv[1:] == ['finish']:
+        finish()
+    else:
+        raise ValueError('expected check, start MODE or finish')
+
+
+if __name__ == '__main__':
+    main()

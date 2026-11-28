@@ -1,0 +1,10 @@
+[Unit]
+Description=Initialize TB132FU idle after firmware startup admission
+
+[Timer]
+OnBootSec=70s
+AccuracySec=1s
+Unit=tb132fu-cpu-idle.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+[Unit]
+Description=TB132FU ordinary display and storage power policy
+After=display-manager.service tb132fu-charging-init.service
+Before=tb132fu-cpu-idle.service
+ConditionPathExists=/sys/devices/platform/10012000.dvfsrc/mm_max_step
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=tb132fu-normal-power
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+ExecStart=/usr/lib/tb132fu/normal-power-init start
+ExecStop=/usr/lib/tb132fu/normal-power-init stop
+TimeoutStartSec=20
+TimeoutStopSec=infinity
+Restart=no

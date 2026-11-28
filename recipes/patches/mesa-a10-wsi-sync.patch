@@ -1,0 +1,126 @@
+diff --git a/src/panfrost/vulkan/panvk_device_memory.c b/src/panfrost/vulkan/panvk_device_memory.c
+index cf9f4c0..c0575cc 100644
+--- a/src/panfrost/vulkan/panvk_device_memory.c
++++ b/src/panfrost/vulkan/panvk_device_memory.c
+@@ -16,6 +16,7 @@
+ 
+ #include "util/u_atomic.h"
+ #include "vk_debug_utils.h"
++#include "vk_internal_exts.h"
+ #include "vk_log.h"
+ 
+ static void
+@@ -79,6 +80,12 @@ panvk_AllocateMemory(VkDevice _device,
+ 
+    assert(pAllocateInfo->sType == VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO);
+ 
++   const struct wsi_memory_allocate_info *wsi_info =
++      vk_find_struct_const(pAllocateInfo->pNext, WSI_MEMORY_ALLOCATE_INFO_MESA);
++   if (physical_device->kbase_node_path[0] &&
++       wsi_info && wsi_info->implicit_sync)
++      return panvk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
++
+    const VkMemoryType *type =
+       &physical_device->memory.types[pAllocateInfo->memoryTypeIndex];
+ 
+diff --git a/src/panfrost/vulkan/panvk_physical_device.c b/src/panfrost/vulkan/panvk_physical_device.c
+index 663e538..3c0d59a 100644
+--- a/src/panfrost/vulkan/panvk_physical_device.c
++++ b/src/panfrost/vulkan/panvk_physical_device.c
+@@ -16,6 +16,7 @@
+ #if defined(HAVE_PAN_KMOD_KBASE)
+ #include <errno.h>
+ #include <fcntl.h>
++#include <limits.h>
+ #include <linux/dma-buf.h>
+ #include <linux/dma-heap.h>
+ #include <linux/sync_file.h>
+@@ -1019,30 +1020,40 @@ kbase_sync_file_wait_func(void *data, UNUSED const uint64_t *targets,
+    if (waiter->fd < 0)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+ 
+-   int timeout_ms;
+-   if (abs_timeout_ns == 0xFFFFFFFFFFFFFFFFULL) {
+-      timeout_ms = -1;
+-   } else {
+-      uint64_t now = os_time_get_nano();
+-      if (abs_timeout_ns <= now)
+-         timeout_ms = 0;
+-      else
+-         timeout_ms = (int)((abs_timeout_ns - now) / 1000000ull);
+-   }
+-
+    struct pollfd pfd = {
+       .fd = waiter->fd,
+       .events = POLLIN | POLLERR | POLLHUP,
+    };
+ 
+    while (true) {
++      int timeout_ms = -1;
++      if (abs_timeout_ns != UINT64_MAX) {
++         uint64_t now = os_time_get_nano();
++         uint64_t remaining = abs_timeout_ns > now ? abs_timeout_ns - now : 0;
++         uint64_t ms = remaining / 1000000ull +
++                       (remaining % 1000000ull != 0);
++         timeout_ms = ms > INT_MAX ? INT_MAX : (int)ms;
++      }
++
+       int ret = poll(&pfd, 1, timeout_ms);
+       if (ret > 0) {
++         if (pfd.revents & POLLNVAL)
++            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+          if (pfd.revents & (POLLERR | POLLHUP))
+             return VK_ERROR_DEVICE_LOST;
+-         return VK_SUCCESS;
++         if (!(pfd.revents & POLLIN))
++            return VK_ERROR_UNKNOWN;
++
++         struct sync_file_info info = {0};
++         if (ioctl(waiter->fd, SYNC_IOC_FILE_INFO, &info))
++            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         if (info.status < 0)
++            return VK_ERROR_DEVICE_LOST;
++         return info.status > 0 ? VK_SUCCESS : VK_ERROR_UNKNOWN;
+       } else if (ret == 0) {
+-         return VK_TIMEOUT;
++         if (abs_timeout_ns != UINT64_MAX &&
++             os_time_get_nano() >= abs_timeout_ns)
++            return VK_TIMEOUT;
+       } else if (errno != EINTR && errno != EAGAIN) {
+          return VK_ERROR_UNKNOWN;
+       }
+@@ -1076,6 +1087,8 @@ kbase_cpu_sync_import_sync_file(struct vk_device *device,
+    if (ioctl(sync_file, SYNC_IOC_FILE_INFO, &info))
+       return vk_errorf(device, VK_ERROR_INVALID_EXTERNAL_HANDLE,
+                        "fd is not a Linux sync_file");
++   if (info.status < 0)
++      return vk_error(device, VK_ERROR_DEVICE_LOST);
+ 
+    int fd = fcntl(sync_file, F_DUPFD_CLOEXEC, 3);
+    if (fd < 0)
+diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
+index ba84e36..4fe5c78 100644
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -2237,7 +2237,9 @@ wsi_signal_semaphore_for_image(struct vk_device *device,
+       wsi_create_sync_for_dma_buf_wait(chain, image,
+                                        VK_SYNC_FEATURE_GPU_WAIT,
+                                        &semaphore->temporary);
+-   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
++   if (result != VK_ERROR_FEATURE_NOT_PRESENT ||
++       (chain->image_info.image_type == WSI_IMAGE_TYPE_DRM &&
++        chain->dma_buf_semaphore != VK_NULL_HANDLE))
+       return result;
+ #endif
+ 
+@@ -2267,7 +2269,9 @@ wsi_signal_fence_for_image(struct vk_device *device,
+       wsi_create_sync_for_dma_buf_wait(chain, image,
+                                        VK_SYNC_FEATURE_CPU_WAIT,
+                                        &fence->temporary);
+-   if (result != VK_ERROR_FEATURE_NOT_PRESENT)
++   if (result != VK_ERROR_FEATURE_NOT_PRESENT ||
++       (chain->image_info.image_type == WSI_IMAGE_TYPE_DRM &&
++        chain->dma_buf_semaphore != VK_NULL_HANDLE))
+       return result;
+ #endif
+ 

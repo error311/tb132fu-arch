@@ -1,0 +1,3 @@
+# The SD root contains the active Arch system image and stays root-only.
+# This view exposes only SD:/Shared for Android/Arch file exchange.
+/run/initramfs/backing/media/Shared /media/SharedSD none noauto,bind,nosuid,nodev,noexec,x-gvfs-hide 0 0

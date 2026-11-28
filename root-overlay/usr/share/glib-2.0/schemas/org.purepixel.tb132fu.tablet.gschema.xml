@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.purepixel.tb132fu.tablet" path="/org/purepixel/tb132fu/tablet/">
+    <key name="fluid-refresh-enabled" type="b">
+      <default>true</default>
+      <summary>Adapt the internal OLED refresh rate to activity</summary>
+      <description>Use the compositor's qualified 60 and 120 Hz modes. Turning this off restores the display mode selected before automatic switching.</description>
+    </key>
+  </schema>
+</schemalist>

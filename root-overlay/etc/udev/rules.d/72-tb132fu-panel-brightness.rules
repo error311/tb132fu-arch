@@ -1,0 +1,3 @@
+# Keep the existing LED control available alongside the native brightness API.
+# systemd-backlight persists the standard backlight device, not a second owner.
+ACTION=="add|change", SUBSYSTEM=="leds", KERNEL=="lcd-backlight", RUN+="/usr/bin/chgrp video /sys%p/brightness", RUN+="/usr/bin/chmod 0664 /sys%p/brightness"

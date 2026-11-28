@@ -1,0 +1,693 @@
+diff --git a/data/80-iio-sensor-proxy.rules b/data/80-iio-sensor-proxy.rules
+index fa8a4b3..c195c84 100644
+--- a/data/80-iio-sensor-proxy.rules
++++ b/data/80-iio-sensor-proxy.rules
+@@ -30,3 +30,6 @@ ENV{IIO_SENSOR_PROXY_TYPE}=="", GOTO="iio_sensor_proxy_end"
+ TAG+="systemd", ENV{SYSTEMD_WANTS}+="iio-sensor-proxy.service"
+ 
+ LABEL="iio_sensor_proxy_end"
++
++# MediaTek HF manager transports independent accelerometer and light clients.
++SUBSYSTEM=="hf_manager", KERNEL=="hf_manager", ENV{IIO_SENSOR_PROXY_TYPE}="mtk-hf-accel mtk-hf-light", ENV{ACCEL_LOCATION}="display", TAG+="systemd", ENV{SYSTEMD_WANTS}+="iio-sensor-proxy.service"
+diff --git a/src/drivers.c b/src/drivers.c
+index 1afb7f0..c1ad061 100644
+--- a/src/drivers.c
++++ b/src/drivers.c
+@@ -27,3 +27,19 @@ gboolean drv_check_udev_sensor_type (GUdevDevice *device,
+ 		g_debug ("Found %s at %s", name, g_udev_device_get_sysfs_path (device));
+ 	return TRUE;
+ }
++
++/* A failed provider inverse cannot be retried into a software-only success.
++ * Keep the fd/context inspectable for the rest of this daemon instance. No
++ * callback source survives on these retained owners and no tablet reset occurs.
++ */
++void
++drv_retain_failed_owner (SensorDevice *sensor_device)
++{
++	static GPtrArray *owners;
++	guint i;
++	if (!owners) owners = g_ptr_array_new ();
++	for (i = 0; i < owners->len; i++)
++		if (g_ptr_array_index (owners, i) == sensor_device) return;
++	g_ptr_array_add (owners, sensor_device);
++	g_warning ("Retaining failed sensor owner: %s", sensor_device->name);
++}
+diff --git a/src/drivers.h b/src/drivers.h
+index 5e0347c..1b6a6f3 100644
+--- a/src/drivers.h
++++ b/src/drivers.h
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include <glib.h>
++#include <gio/gio.h>
+ #include <gudev/gudev.h>
+ 
+ #include "accel-attributes.h"
+@@ -67,6 +68,8 @@ struct SensorDevice {
+ 	SensorDriver        *drv;
+ 	gpointer             priv;
+ 	char                *name;
++	GError              *error;
++	gboolean             retained; /* Failed hardware inverse; do not free/retry. */
+ 
+ 	/* Callback function and data as pass to driver_open() */
+ 	ReadingsUpdateFunc   callback_func;
+@@ -136,6 +139,8 @@ driver_set_polling (SensorDevice *sensor_device,
+ 	driver->set_polling (sensor_device, state);
+ }
+ 
++void drv_retain_failed_owner (SensorDevice *sensor_device);
++
+ static inline void
+ driver_close (SensorDevice *sensor_device)
+ {
+@@ -143,6 +148,11 @@ driver_close (SensorDevice *sensor_device)
+ 
+ 	g_return_if_fail (sensor_device);
+ 	driver_set_polling (sensor_device, FALSE);
++	if (sensor_device->retained) {
++		drv_retain_failed_owner (sensor_device);
++		return;
++	}
++	g_clear_error (&sensor_device->error);
+ 	g_clear_pointer (&sensor_device->name, g_free);
+ 	driver = sensor_device->drv;
+ 	g_return_if_fail (driver->close);
+@@ -169,3 +179,6 @@ extern SensorDriver ssc_compass;
+ #endif
+ 
+ gboolean drv_check_udev_sensor_type (GUdevDevice *device, const gchar *match, const char *name);
++
++extern SensorDriver mtk_hf_accel;
++extern SensorDriver mtk_hf_light;
+diff --git a/src/drv-mtk-hf.c b/src/drv-mtk-hf.c
+new file mode 100644
+index 0000000..6126e8e
+--- /dev/null
++++ b/src/drv-mtk-hf.c
+@@ -0,0 +1,365 @@
++/* SPDX-License-Identifier: GPL-3.0-or-later */
++/* MediaTek sensor/2.0 HF Manager backend. Wire ABI: hf_sensor_io.h, D87.
++ * Each descriptor owns an independent kernel client and explicit request.
++ */
++#include "drivers.h"
++#include "accel-mount-matrix.h"
++#include "accel-scale.h"
++#include <glib-unix.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <sys/ioctl.h>
++#include <sys/stat.h>
++#include <time.h>
++#include <errno.h>
++#include <string.h>
++
++#define HF_ACCEL 1
++#define HF_LIGHT 5
++#define HF_PACKET_SIZE 68
++#define HF_EVENT_SIZE 76
++#define HF_CMD_SIZE 52
++#define HF_REGISTER _IOWR('a', 1, char[HF_PACKET_SIZE])
++#define HF_INFO _IOWR('a', 6, char[HF_PACKET_SIZE])
++#define HF_READY _IOWR('a', 8, char[HF_PACKET_SIZE])
++
++typedef struct {
++	GUdevDevice *device;
++	char *path;
++	int fd;
++	guint watch;
++	guint deadline;
++	guint health;
++	guint type;
++	guint gain;
++	gint64 enabled_ns;
++	gboolean enabled;
++	gboolean received;
++	AccelVec3 *matrix;
++} HfData;
++
++static void hf_set_polling (SensorDevice *sensor, gboolean state);
++
++static gint64
++boottime_ns (void)
++{
++	struct timespec ts;
++	if (clock_gettime (CLOCK_BOOTTIME, &ts) < 0)
++		return -1;
++	return (gint64) ts.tv_sec * G_GINT64_CONSTANT (1000000000) + ts.tv_nsec;
++}
++
++static gboolean
++provider_ready (void)
++{
++	static char *state_path;
++	g_autoptr (GDir) dir = NULL;
++	const char *entry;
++	if (!state_path) {
++		dir = g_dir_open ("/sys/bus/platform/devices", 0, NULL);
++		if (!dir) return FALSE;
++		while ((entry = g_dir_read_name (dir))) {
++			g_autofree char *candidate = g_build_filename ("/sys/bus/platform/devices", entry,
++								    "scp_startup_state", NULL);
++			if (g_file_test (candidate, G_FILE_TEST_IS_REGULAR)) {
++				state_path = g_strdup (candidate);
++				break;
++			}
++		}
++	}
++	if (state_path) {
++		g_autofree char *text = NULL;
++		g_auto (GStrv) fields = NULL;
++		gboolean active = FALSE, phase = FALSE;
++		guint i;
++		if (!g_file_get_contents (state_path, &text, NULL, NULL))
++			return FALSE;
++		fields = g_strsplit_set (text, " \n", -1);
++		for (i = 0; fields[i]; i++) {
++			if (g_str_equal (fields[i], "active=1")) active = TRUE;
++			if (g_str_equal (fields[i], "phase=11")) phase = TRUE;
++			if ((g_str_has_prefix (fields[i], "error=") && !g_str_equal (fields[i], "error=0")) ||
++			    (g_str_has_prefix (fields[i], "stop_error=") && !g_str_equal (fields[i], "stop_error=0")) ||
++			    (g_str_has_prefix (fields[i], "inverse_error=") && !g_str_equal (fields[i], "inverse_error=0")))
++				return FALSE;
++		}
++		return active && phase;
++	}
++	return FALSE;
++}
++
++static gboolean
++inventory (int fd, guint type, guint *gain)
++{
++	guint8 packet[HF_PACKET_SIZE] = { 0 };
++	guint32 raw_gain;
++	struct stat st;
++	if (fstat (fd, &st) < 0 || !S_ISCHR (st.st_mode) || !provider_ready ())
++		return FALSE;
++	if (ioctl (fd, HF_READY, packet) < 0 || !packet[4])
++		return FALSE;
++	memset (packet, 0, sizeof packet);
++	packet[0] = type;
++	if (ioctl (fd, HF_REGISTER, packet) < 0 || !packet[4])
++		return FALSE;
++	memset (packet, 0, sizeof packet);
++	packet[0] = type;
++	if (ioctl (fd, HF_INFO, packet) < 0 || packet[4] != type)
++		return FALSE;
++	memcpy (&raw_gain, packet + 8, sizeof raw_gain);
++	*gain = GUINT32_FROM_LE (raw_gain);
++	return *gain > 0 && *gain <= 10000000;
++}
++
++static int
++control (HfData *d, gboolean enabled)
++{
++	guint8 command[HF_CMD_SIZE] = { 0 };
++	gint64 period = GINT64_TO_LE (d->type == HF_ACCEL ? 80000000 : 800000000);
++	ssize_t result;
++	command[0] = d->type;
++	command[1] = enabled ? 0x11 : 0; /* ENABLE plus per-client downsampling. */
++	command[2] = 16; /* Fitted libhfmanager uses a batch payload for OFF too. */
++	if (enabled) {
++		memcpy (command + 4, &period, sizeof period);
++		/* Remaining payload is zero: latency_ns = 0. */
++	}
++	result = write (d->fd, command, sizeof command);
++	/* This command ABI returns ZERO on success; it is not a byte stream. */
++	return result == 0 ? 0 : result < 0 ? errno : EIO;
++}
++
++static void
++remove_sources (HfData *d)
++{
++	if (d->watch) g_source_remove (d->watch);
++	if (d->deadline) g_source_remove (d->deadline);
++	if (d->health) g_source_remove (d->health);
++	d->watch = d->deadline = d->health = 0;
++}
++
++static void
++fail_sensor (SensorDevice *sensor, int error, const char *operation,
++	     gboolean uncertain)
++{
++	HfData *d = sensor->priv;
++	if (sensor->error)
++		return;
++	sensor->error = g_error_new (G_IO_ERROR, g_io_error_from_errno (error),
++		"HF %s: %s", operation, g_strerror (error));
++	remove_sources (d);
++	if (d->enabled && !uncertain) {
++		/* A failed disable clears the fitted kernel's software request bit.
++		 * Never retry it as proof of physical retirement.
++		 */
++		uncertain = !provider_ready () || control (d, FALSE) != 0 || !provider_ready ();
++		if (!uncertain) d->enabled = FALSE;
++	}
++	sensor->retained = uncertain;
++	if (!uncertain && d->fd >= 0) {
++		close (d->fd);
++		d->fd = -1;
++	}
++	g_warning ("%s%s", sensor->error->message,
++		   uncertain ? "; retaining failed HF client and request" : "");
++	sensor->callback_func (sensor, NULL, sensor->user_data);
++}
++
++static gboolean
++first_sample_deadline (gpointer user_data)
++{
++	SensorDevice *sensor = user_data;
++	HfData *d = sensor->priv;
++	d->deadline = 0;
++	if (!d->received)
++		fail_sensor (sensor, ETIMEDOUT, "first sample", FALSE);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean
++provider_health (gpointer user_data)
++{
++	SensorDevice *sensor = user_data;
++	HfData *d = sensor->priv;
++	if (provider_ready ())
++		return G_SOURCE_CONTINUE;
++	d->health = 0;
++	fail_sensor (sensor, ENODEV, "provider stopped", TRUE);
++	return G_SOURCE_REMOVE;
++}
++
++static gboolean
++data_ready (gint fd, GIOCondition condition, gpointer user_data)
++{
++	SensorDevice *sensor = user_data;
++	HfData *d = sensor->priv;
++	guint8 events[HF_EVENT_SIZE * 16];
++	ssize_t length;
++	guint offset;
++	if (condition & (G_IO_ERR | G_IO_HUP | G_IO_NVAL)) {
++		d->watch = 0;
++		fail_sensor (sensor, ENODEV, "provider disappeared", TRUE);
++		return G_SOURCE_REMOVE;
++	}
++	length = read (fd, events, sizeof events);
++	if (!length || (length < 0 && (errno == EAGAIN || errno == EINTR)))
++		return G_SOURCE_CONTINUE; /* Empty FIFO is zero, not end-of-file. */
++	if (length < 0 || length % HF_EVENT_SIZE) {
++		d->watch = 0;
++		fail_sensor (sensor, length < 0 ? errno : EPROTO, "event read", FALSE);
++		return G_SOURCE_REMOVE;
++	}
++	if (!provider_ready ()) {
++		d->watch = 0;
++		fail_sensor (sensor, ENODEV, "provider not ready", TRUE);
++		return G_SOURCE_REMOVE;
++	}
++	for (offset = 0; offset < (guint) length; offset += HF_EVENT_SIZE) {
++		gint64 timestamp;
++		gint32 words[3];
++		const guint8 *event = events + offset;
++		if (event[8] != d->type || event[10] != 0)
++			continue;
++		memcpy (&timestamp, event, sizeof timestamp);
++		if (GINT64_FROM_LE (timestamp) < d->enabled_ns)
++			continue;
++		memcpy (words, event + 12, sizeof words);
++		if (d->type == HF_ACCEL) {
++			AccelReadings readings;
++			AccelVec3 vector = { GINT32_FROM_LE (words[0]), GINT32_FROM_LE (words[1]), GINT32_FROM_LE (words[2]) };
++			if (!apply_mount_matrix (d->matrix, &vector))
++				continue;
++			readings.accel_x = vector.x;
++			readings.accel_y = vector.y;
++			readings.accel_z = vector.z;
++			set_accel_scale (&readings.scale, 1.0 / d->gain);
++			d->received = TRUE;
++			sensor->callback_func (sensor, &readings, sensor->user_data);
++		} else {
++			LightReadings readings = { (gdouble) GINT32_FROM_LE (words[0]) / d->gain, TRUE };
++			if (readings.level < 0)
++				continue;
++			d->received = TRUE;
++			sensor->callback_func (sensor, &readings, sensor->user_data);
++		}
++		if (d->received && d->deadline) {
++			g_source_remove (d->deadline);
++			d->deadline = 0;
++		}
++	}
++	return G_SOURCE_CONTINUE;
++}
++
++static gboolean
++hf_discover (GUdevDevice *device, guint type, const char *tag)
++{
++	const char *path;
++	guint gain;
++	int fd;
++	gboolean found;
++	if (!g_str_equal (g_udev_device_get_subsystem (device), "hf_manager") ||
++	    !drv_check_udev_sensor_type (device, tag, NULL))
++		return FALSE;
++	path = g_udev_device_get_device_file (device);
++	if (!path || !g_str_equal (path, "/dev/hf_manager"))
++		return FALSE;
++	fd = open (path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++	if (fd < 0)
++		return FALSE;
++	found = inventory (fd, type, &gain);
++	close (fd); /* Inventory creates no sensor request. */
++	return found;
++}
++
++static gboolean hf_accel_discover (GUdevDevice *d) { return hf_discover (d, HF_ACCEL, "mtk-hf-accel"); }
++static gboolean hf_light_discover (GUdevDevice *d) { return hf_discover (d, HF_LIGHT, "mtk-hf-light"); }
++
++static SensorDevice *
++hf_open (GUdevDevice *device, guint type)
++{
++	SensorDevice *sensor = g_new0 (SensorDevice, 1);
++	HfData *d = g_new0 (HfData, 1);
++	sensor->priv = d;
++	sensor->name = g_strdup (type == HF_ACCEL ? "MediaTek HF accelerometer" : "MediaTek HF ambient light");
++	d->device = g_object_ref (device);
++	d->path = g_strdup (g_udev_device_get_device_file (device));
++	d->fd = -1;
++	d->type = type;
++	if (type == HF_ACCEL) d->matrix = setup_mount_matrix (device);
++	return sensor;
++}
++
++static SensorDevice *hf_accel_open (GUdevDevice *d) { return hf_open (d, HF_ACCEL); }
++static SensorDevice *hf_light_open (GUdevDevice *d) { return hf_open (d, HF_LIGHT); }
++
++static void
++hf_set_polling (SensorDevice *sensor, gboolean state)
++{
++	HfData *d = sensor->priv;
++	int ret;
++	if (sensor->retained || (state && sensor->error))
++		return;
++	if (state == d->enabled)
++		return;
++	if (!state) {
++		remove_sources (d);
++		if (!provider_ready ()) {
++			fail_sensor (sensor, ENODEV, "disable without provider", TRUE);
++			return;
++		}
++		ret = control (d, FALSE);
++		if (ret || !provider_ready ()) {
++			fail_sensor (sensor, ret ? ret : ENODEV, "disable", TRUE);
++			return;
++		}
++		d->enabled = FALSE;
++		close (d->fd);
++		d->fd = -1;
++		return;
++	}
++	d->fd = open (d->path, O_RDWR | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
++	if (d->fd < 0 || !inventory (d->fd, d->type, &d->gain)) {
++		fail_sensor (sensor, d->fd < 0 ? errno : ENODEV, "fresh admission", FALSE);
++		return;
++	}
++	d->enabled_ns = boottime_ns ();
++	if (d->enabled_ns < 0) {
++		fail_sensor (sensor, EIO, "sample clock", FALSE);
++		return;
++	}
++	d->enabled = TRUE; /* The following RPC can partially acquire its request. */
++	d->received = FALSE;
++	ret = control (d, TRUE);
++	if (ret) {
++		fail_sensor (sensor, ret, "enable", TRUE);
++		return;
++	}
++	d->watch = g_unix_fd_add (d->fd, G_IO_IN | G_IO_ERR | G_IO_HUP | G_IO_NVAL, data_ready, sensor);
++	d->deadline = g_timeout_add_seconds (4, first_sample_deadline, sensor);
++	d->health = g_timeout_add_seconds (2, provider_health, sensor);
++}
++
++static void
++hf_close (SensorDevice *sensor)
++{
++	HfData *d = sensor->priv;
++	g_assert (!sensor->retained && !d->enabled);
++	remove_sources (d);
++	if (d->fd >= 0) close (d->fd);
++	g_clear_object (&d->device);
++	g_free (d->path);
++	g_free (d->matrix);
++	g_free (d);
++	g_free (sensor);
++}
++
++SensorDriver mtk_hf_accel = {
++	.driver_name = "MediaTek HF accelerometer", .type = DRIVER_TYPE_ACCEL,
++	.discover = hf_accel_discover, .open = hf_accel_open,
++	.set_polling = hf_set_polling, .close = hf_close,
++};
++SensorDriver mtk_hf_light = {
++	.driver_name = "MediaTek HF ambient light", .type = DRIVER_TYPE_LIGHT,
++	.discover = hf_light_discover, .open = hf_light_open,
++	.set_polling = hf_set_polling, .close = hf_close,
++};
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 9c7e8cd..d794d81 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -41,6 +41,7 @@ typedef struct {
+ 	GDBusConnection *connection;
+ 	guint name_id;
+ 	int ret;
++	gboolean stopping;
+ 
+ 	PolkitAuthority *auth;
+ 
+@@ -71,6 +72,8 @@ static const SensorDriver * const drivers[] = {
+ 	&iio_buffer_accel,
+ 	&iio_poll_accel,
+ 	&input_accel,
++	&mtk_hf_accel,
++	&mtk_hf_light,
+ 	&iio_buffer_light,
+ 	&iio_poll_light,
+ 	&hwmon_light,
+@@ -122,11 +125,18 @@ driver_type_exists (SensorData *data,
+ 	return (DRIVER_FOR_TYPE(driver_type) != NULL);
+ }
+ 
++static gboolean
++driver_type_available (SensorData *data, DriverType type)
++{
++	return driver_type_exists (data, type) &&
++		(!DEVICE_FOR_TYPE(type) || !DEVICE_FOR_TYPE(type)->error);
++}
++
+ static gboolean
+ find_sensors (GUdevClient *client,
+ 	      SensorData  *data)
+ {
+-	GList *devices, *input, *platform, *l;
++	GList *devices, *input, *platform, *hf, *l;
+ 	gboolean found = FALSE;
+ 
+ 	devices = g_udev_client_query_by_subsystem (client, "iio");
+@@ -134,6 +144,8 @@ find_sensors (GUdevClient *client,
+ 	platform = g_udev_client_query_by_subsystem (client, "platform");
+ 	devices = g_list_concat (devices, input);
+ 	devices = g_list_concat (devices, platform);
++	hf = g_udev_client_query_by_subsystem (client, "hf_manager");
++	devices = g_list_concat (devices, hf);
+ #ifdef HAS_LIBSSC
+ 	GList *fastrpc;
+ 	fastrpc = g_udev_client_query_by_subsystem (client, "misc");
+@@ -247,7 +259,7 @@ send_dbus_event_for_client (SensorData     *data,
+ 	if (mask & PROP_HAS_ACCELEROMETER) {
+ 		gboolean has_accel;
+ 
+-		has_accel = driver_type_exists (data, DRIVER_TYPE_ACCEL);
++		has_accel = driver_type_available (data, DRIVER_TYPE_ACCEL);
+ 		g_variant_builder_add (&props_builder, "{sv}", "HasAccelerometer",
+ 				       g_variant_new_boolean (has_accel));
+ 
+@@ -274,7 +286,7 @@ send_dbus_event_for_client (SensorData     *data,
+ 	if (mask & PROP_HAS_AMBIENT_LIGHT) {
+ 		gboolean has_als;
+ 
+-		has_als = driver_type_exists (data, DRIVER_TYPE_LIGHT);
++		has_als = driver_type_available (data, DRIVER_TYPE_LIGHT);
+ 		g_variant_builder_add (&props_builder, "{sv}", "HasAmbientLight",
+ 				       g_variant_new_boolean (has_als));
+ 
+@@ -422,6 +434,20 @@ client_release (SensorData            *data,
+ 	}
+ 
+ 	g_hash_table_remove (ht, sender);
++	{
++		GPtrArray *pending = data->sensor_startup_dbus_invocations_delayed[driver_type];
++		guint index = 0;
++		while (index < pending->len) {
++			GDBusMethodInvocation *inv = g_ptr_array_index (pending, index);
++			if (g_strcmp0 (g_dbus_method_invocation_get_sender (inv), sender) != 0) {
++				index++;
++				continue;
++			}
++			g_dbus_method_invocation_return_error (inv, G_IO_ERROR, G_IO_ERROR_CANCELLED,
++				"Sensor claim released before the first reading");
++			g_ptr_array_remove_index (pending, index);
++		}
++	}
+ 
+ 	if (driver_type_exists (data, driver_type) &&
+ 	    g_hash_table_size (ht) == 0) {
+@@ -506,6 +532,11 @@ handle_generic_method_call (SensorData            *data,
+ 	ht = data->clients[driver_type];
+ 
+ 	if (g_str_has_prefix (method_name, "Claim")) {
++		SensorDevice *device = DEVICE_FOR_TYPE(driver_type);
++		if (device && device->error) {
++			g_dbus_method_invocation_return_gerror (invocation, device->error);
++			return;
++		}
+ 		watch_id = GPOINTER_TO_UINT (g_hash_table_lookup (ht, sender));
+ 		if (watch_id > 0) {
+ 			g_debug ("Sender '%s' already claimed device, no-op", sender);
+@@ -550,7 +581,10 @@ handle_generic_method_call (SensorData            *data,
+ 		}
+ 	} else if (g_str_has_prefix (method_name, "Release")) {
+ 		client_release (data, sender, driver_type);
+-		g_dbus_method_invocation_return_value (invocation, NULL);
++		if (DEVICE_FOR_TYPE(driver_type) && DEVICE_FOR_TYPE(driver_type)->error)
++			g_dbus_method_invocation_return_gerror (invocation, DEVICE_FOR_TYPE(driver_type)->error);
++		else
++			g_dbus_method_invocation_return_value (invocation, NULL);
+ 	}
+ }
+ 
+@@ -610,13 +644,13 @@ handle_get_property (GDBusConnection *connection,
+ 	g_assert (data->connection);
+ 
+ 	if (g_strcmp0 (property_name, "HasAccelerometer") == 0)
+-		return g_variant_new_boolean (driver_type_exists (data, DRIVER_TYPE_ACCEL));
++		return g_variant_new_boolean (driver_type_available (data, DRIVER_TYPE_ACCEL));
+ 	if (g_strcmp0 (property_name, "AccelerometerOrientation") == 0)
+ 		return g_variant_new_string (orientation_to_string (data->previous_orientation));
+ 	if (g_strcmp0 (property_name, "AccelerometerTilt") == 0)
+ 		return g_variant_new_string (tilt_to_string (data->previous_tilt));
+ 	if (g_strcmp0 (property_name, "HasAmbientLight") == 0)
+-		return g_variant_new_boolean (driver_type_exists (data, DRIVER_TYPE_LIGHT));
++		return g_variant_new_boolean (driver_type_available (data, DRIVER_TYPE_LIGHT));
+ 	if (g_strcmp0 (property_name, "LightLevelUnit") == 0)
+ 		return g_variant_new_string (data->uses_lux ? "lux" : "vendor");
+ 	if (g_strcmp0 (property_name, "LightLevel") == 0)
+@@ -702,8 +736,9 @@ name_lost_handler (GDBusConnection *connection,
+ 		   const gchar     *name,
+ 		   gpointer         user_data)
+ {
++	SensorData *data = user_data;
+ 	g_debug ("iio-sensor-proxy is already running, or it cannot own its D-Bus name. Verify installation.");
+-	exit (0);
++	g_main_loop_quit (data->loop);
+ }
+ 
+ static void
+@@ -716,12 +751,12 @@ bus_acquired_handler (GDBusConnection *connection,
+ 		"iio",
+ 		"input",
+ 		"platform",
++		"hf_manager",
+ #ifdef HAS_LIBSSC
+ 		"misc",
+ #endif
+ 		NULL
+     };
+-	guint i;
+ 
+ 	g_dbus_connection_register_object (connection,
+ 					   SENSOR_PROXY_DBUS_PATH,
+@@ -844,6 +879,22 @@ maybe_notify_sensor_startup_finished (SensorData *data,
+ 	}
+ }
+ 
++static void
++sensor_failed (SensorDevice *sensor, SensorData *data)
++{
++	DriverType type = sensor->drv->type;
++	if (data->stopping)
++		return;
++	GPtrArray *pending = data->sensor_startup_dbus_invocations_delayed[type];
++	guint i;
++	for (i = 0; i < pending->len; i++)
++		g_dbus_method_invocation_return_gerror (g_ptr_array_index (pending, i), sensor->error);
++	g_ptr_array_set_size (pending, 0);
++	data->sensor_startup_dbus_event_delayed[type] = FALSE;
++	g_hash_table_remove_all (data->clients[type]);
++	send_driver_changed_dbus_event (data, type);
++}
++
+ static void
+ accel_changed_func (SensorDevice *sensor_device,
+ 		    gpointer      readings_data,
+@@ -854,6 +905,10 @@ accel_changed_func (SensorDevice *sensor_device,
+ 	OrientationUp orientation;
+ 	Tilt tilt;
+ 
++	if (!readings_data && sensor_device->error) {
++		sensor_failed (sensor_device, data);
++		return;
++	}
+ 	//FIXME handle errors
+ 	g_debug ("Accel sent by driver (quirk applied): %d, %d, %d (scale: %lf,%lf,%lf)",
+ 		 readings->accel_x, readings->accel_y, readings->accel_z,
+@@ -900,6 +955,10 @@ light_changed_func (SensorDevice *sensor_device,
+ 	SensorData *data = user_data;
+ 	LightReadings *readings = (LightReadings *) readings_data;
+ 
++	if (!readings_data && sensor_device->error) {
++		sensor_failed (sensor_device, data);
++		return;
++	}
+ 	//FIXME handle errors
+ 	g_debug ("Light level sent by driver (quirk applied): %lf (unit: %s)",
+ 		 readings->level, data->uses_lux ? "lux" : "vendor");
+@@ -1000,6 +1059,16 @@ free_sensor_data (SensorData *data)
+ 	if (data == NULL)
+ 		return;
+ 
++	data->stopping = TRUE;
++	for (i = 0; i < NUM_SENSOR_TYPES; i++) {
++		GPtrArray *pending = data->sensor_startup_dbus_invocations_delayed[i];
++		guint j;
++		if (!pending) continue;
++		for (j = 0; j < pending->len; j++)
++			g_dbus_method_invocation_return_error (g_ptr_array_index (pending, j),
++				G_IO_ERROR, G_IO_ERROR_CLOSED, "Sensor service is stopping");
++		g_ptr_array_set_size (pending, 0);
++	}
+ 	if (data->name_id != 0) {
+ 		g_bus_unown_name (data->name_id);
+ 		data->name_id = 0;
+@@ -1116,7 +1185,8 @@ sensor_changes (GUdevClient *client,
+ 						send_driver_changed_dbus_event (data, driver->type);
+ 					}
+ 				}
+-				break;
++				if (g_strcmp0 (g_udev_device_get_subsystem (device), "hf_manager") != 0)
++					break;
+ 			}
+ 		}
+ 	}
+diff --git a/src/meson.build b/src/meson.build
+index 3337e24..972ca34 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -24,6 +24,7 @@ resources = gnome.compile_resources(
+ sources = [
+   'iio-sensor-proxy.c',
+   'drivers.c',
++  'drv-mtk-hf.c',
+   'orientation.c',
+   'drv-iio-buffer-accel.c',
+   'drv-iio-poll-accel.c',

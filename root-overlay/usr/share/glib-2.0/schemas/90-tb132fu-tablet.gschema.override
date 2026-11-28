@@ -1,0 +1,3 @@
+# Keep the standard screen-keyboard switch reachable without a physical keyboard.
+[org.gnome.desktop.a11y]
+always-show-universal-access-status=true

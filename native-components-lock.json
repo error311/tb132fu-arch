@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "cohort": "gnome-native-settings-a02",
+  "kernel_changed": false,
+  "packages": [
+    {
+      "name": "gnome-control-center",
+      "version": "51.1-1.1",
+      "package": "gnome-control-center-51.1-1.1-aarch64.pkg.tar.xz",
+      "sha256": "896cedb198ae58b0d9462c07bd673ec8ea1d65a5f31a6dfecb1ac63fefa2a735",
+      "source_commit": "4553d56b28a476586f3285703c7635b5d140857c",
+      "source_archive": "gnome-control-center-source.tar.gz",
+      "source_sha256": "78ec2df787ebc83715e8f73df569f0c3490ae2c99636dd3c81b39fc48e4a596e",
+      "stock_sha256": "47ca146edf352361e9af26af10f6d85d406af388c18ab82b648c439548c190f0"
+    },
+    {
+      "name": "gnome-shell",
+      "version": "1:51.1-1.2",
+      "package": "gnome-shell-51.1-1.2-aarch64.pkg.tar.xz",
+      "sha256": "3f4bb7465ec7d344e59abf91488152bdb8364fdc730162bd46e89524da1e58f8",
+      "source_commit": "2b4738d0a9b5bd22aabbf0900c494ee688afd043",
+      "source_archive": "gnome-shell-source.tar.gz",
+      "source_sha256": "cf8168778bd8d2de58a7647ae0fdca013bf974f3d715a578f016801dcbacd4e6",
+      "stock_sha256": "6f8a639aef13b2f6010da22c290f83aa0cade8f923236d6c417b9b3c4dfcfd7f"
+    },
+    {
+      "name": "gnome-settings-daemon",
+      "version": "51.1-1.2",
+      "package": "gnome-settings-daemon-51.1-1.2-aarch64.pkg.tar.xz",
+      "sha256": "803a685278d9b70f879063980259b4ac0664867060ab2b0cf60db53cdb8e3f1c",
+      "source_commit": "2407b9331a0f4f159d6bc01e7487c1e89de6caeb",
+      "source_archive": "gnome-settings-daemon-source.tar.gz",
+      "source_sha256": "6b93ebbd6c9de90882cbf06ca13fd8ceee3dc62a17541ee36c3008f1f5165a2a",
+      "stock_sha256": "2398ce0b78923eb42f2bf755dbb322a1d3e6ab185e53005f1e5e90278bb074cc"
+    }
+  ]
+}

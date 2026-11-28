@@ -1,0 +1,63 @@
+#!/usr/lib/tb132fu/busybox sh
+# Pure selection backend: no mounts, device writes, resets or persistent request.
+# Explicit files make the actual parser testable with captured/synthetic inputs.
+set -fu
+PATH=/usr/bin:/usr/lib/tb132fu/bin
+export PATH
+line=${1:-/proc/cmdline}
+tag=${2:-/proc/device-tree/chosen/atag,boot}
+automatic=${3:-}
+case "$automatic" in ''|--normal-request) ;; *) printf 'android\n'; exit 0 ;; esac
+[ "$#" -le 3 ] || { printf 'android\n'; exit 0; }
+selection=
+media=
+bad=0
+seen_selection=0
+seen_media=0
+seen_mode=0
+for token in $(cat "$line" 2>/dev/null); do
+    case "$token" in
+        tb132fu.arch=*)
+            [ "$seen_selection" = 0 ] || bad=1
+            seen_selection=1
+            selection=${token#*=}
+            ;;
+        tb132fu.arch_media=*)
+            [ "$seen_media" = 0 ] || bad=1
+            seen_media=1
+            media=${token#*=}
+            case "$media" in ''|*[!A-Fa-f0-9-]*) bad=1 ;; esac
+            ;;
+        androidboot.mode=*)
+            [ "$seen_mode" = 0 ] || bad=1
+            seen_mode=1
+            [ "${token#*=}" = normal ] || bad=1
+            ;;
+    esac
+done
+case "$selection:$bad" in
+    probe:0|root:0) ;;
+    :0)
+        # Merely admit the caller's removable-file preflight. This does not
+        # select Arch, consume a request or mount anything by itself.
+        if [ "$automatic" = --normal-request ] &&
+                [ "$seen_selection" = 0 ] && [ "$seen_media" = 0 ]; then
+            selection=request
+        else
+            printf 'android\n'; exit 0
+        fi
+        ;;
+    *) printf 'android\n'; exit 0 ;;
+esac
+# MTK's boot tag has bootmode as its third little-endian u32. Only NORMAL_BOOT
+# is eligible. Unknown/short/missing tags and recovery/charger modes stay Android.
+length=$(stat -Lc '%s' "$tag" 2>/dev/null) || { printf 'android\n'; exit 0; }
+case "$length" in ''|*[!0-9]*) printf 'android\n'; exit 0 ;; esac
+[ "$length" -ge 12 ] || { printf 'android\n'; exit 0; }
+mode=$(xxd -p -s 8 -l 4 "$tag" 2>/dev/null)
+[ "$mode" = 00000000 ] || { printf 'android\n'; exit 0; }
+if [ "$selection" = root ] && [ -n "$media" ]; then
+    printf 'root %s\n' "$media"
+else
+    printf '%s\n' "$selection"
+fi

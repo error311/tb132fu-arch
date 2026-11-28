@@ -1,0 +1,12 @@
+[Unit]
+Description=TB132FU fitted charge-pump initialization for native Arch
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/tb132fu/charging-init
+TimeoutStartSec=infinity
+TimeoutStopSec=infinity
+
+[Install]
+WantedBy=multi-user.target

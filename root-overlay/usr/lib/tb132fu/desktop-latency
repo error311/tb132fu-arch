@@ -1,0 +1,265 @@
+#!/usr/bin/python3
+"""Own a runnable-task utilization hint for the fitted native compositor.
+
+No governor, affinity, priority, voltage, GPU limit or suspend control changes.
+The process wait is event driven; there is no periodic wake while leased.
+"""
+import ctypes
+import errno
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import stat
+import sys
+import time
+
+BASE = Path('/run/tb132fu-desktop-latency')
+STATE = BASE / 'state.json'
+MINIMUM = 512
+
+
+class Attr(ctypes.Structure):
+    _fields_ = [('size', ctypes.c_uint32), ('policy', ctypes.c_uint32),
+                ('flags', ctypes.c_uint64), ('nice', ctypes.c_int32),
+                ('priority', ctypes.c_uint32), ('runtime', ctypes.c_uint64),
+                ('deadline', ctypes.c_uint64), ('period', ctypes.c_uint64),
+                ('util_min', ctypes.c_uint32), ('util_max', ctypes.c_uint32)]
+
+
+class IO:
+    def __init__(self):
+        self.libc = ctypes.CDLL(None, use_errno=True)
+        self.libc.syscall.restype = ctypes.c_long
+        assert os.uname().machine == 'aarch64' and ctypes.sizeof(Attr) == 56
+
+    def attrs(self, tid):
+        value = Attr()
+        value.size = 56
+        if self.libc.syscall(275, tid, ctypes.byref(value), 56, 0):
+            raise OSError(ctypes.get_errno(), 'sched_getattr')
+        return {name: getattr(value, name) for name, _ in Attr._fields_}
+
+    def minimum(self, tid, minimum):
+        before = self.attrs(tid)
+        value = Attr(**before)
+        # KEEP_POLICY | KEEP_PARAMS | UTIL_CLAMP_MIN; retain reset-on-fork.
+        value.flags = (value.flags & 1) | 0x38
+        value.util_min = minimum
+        if self.libc.syscall(274, tid, ctypes.byref(value), 0):
+            raise OSError(ctypes.get_errno(), 'sched_setattr utilization hint')
+
+    def tasks(self, pid):
+        return sorted(int(p.name) for p in (Path('/proc') / str(pid) / 'task').iterdir())
+
+    def task(self, pid, tid):
+        path = Path('/proc') / str(pid) / 'task' / str(tid)
+        fields = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+        return {'start': int(fields[19]), 'comm': (path / 'comm').read_text().strip()}
+
+    def process(self, pid):
+        path = Path('/proc') / str(pid)
+        fields = (path / 'stat').read_text().rsplit(')', 1)[1].split()
+        uid = int(next(s.split()[1] for s in (path / 'status').read_text().splitlines()
+                       if s.startswith('Uid:')))
+        executable = path / 'exe'
+        target = os.readlink(executable).removesuffix(' (deleted)')
+        info = executable.stat()
+        if target != '/usr/bin/gnome-shell' or not 1000 <= uid < 60000:
+            raise ValueError('Not a local human GNOME compositor')
+        if info.st_uid != 0 or info.st_mode & 0o022 or not stat.S_ISREG(info.st_mode):
+            raise ValueError('Compositor executable ownership mismatch')
+        return {'pid': pid, 'uid': uid, 'start': int(fields[19]),
+                'exe_device': info.st_dev, 'exe_inode': info.st_ino}
+
+    def discover(self):
+        for path in sorted(Path('/proc').glob('[0-9]*'), key=lambda p: int(p.name)):
+            try:
+                if (path / 'comm').read_text().strip() == 'gnome-shell':
+                    return self.process(int(path.name))
+            except (OSError, ValueError):
+                continue
+        return None
+
+    def publish(self, data):
+        temporary = STATE.with_suffix('.new')
+        with temporary.open('w') as output:
+            os.fchmod(output.fileno(), 0o600)
+            json.dump(data, output, indent=2)
+            output.write('\n')
+            output.flush()
+            os.fsync(output.fileno())
+        temporary.replace(STATE)
+
+
+def disappeared(error):
+    return isinstance(error, OSError) and error.errno in (errno.ENOENT, errno.ESRCH)
+
+
+def restore(io, state):
+    lease = state.get('lease')
+    if not lease:
+        state['stage'] = 'retired'
+        io.publish(state)
+        return
+    pid = lease['process']['pid']
+    try:
+        current = io.process(pid)
+    except ValueError:
+        current = None
+        state['restoration'] = 'replacement executable untouched'
+    except OSError as error:
+        if not disappeared(error):
+            raise
+        current = None
+    if current is not None and current != lease['process']:
+        # An exec/PID replacement does not grant ownership of the replacement.
+        state['restoration'] = 'process identity changed; replacement untouched'
+    elif current is not None:
+        for tid in io.tasks(pid):
+            try:
+                task = io.task(pid, tid)
+                attrs = io.attrs(tid)
+                saved = lease['tasks'].get(str(tid))
+                if tid in lease['applied']:
+                    if task['start'] != saved['start']:
+                        continue
+                    if attrs['util_min'] != MINIMUM:
+                        state.setdefault('foreign_updates', []).append(tid)
+                        continue
+                    io.minimum(tid, saved['attrs']['util_min'])
+                    after = io.attrs(tid)
+                    if after['util_min'] != saved['attrs']['util_min'] or after['util_max'] != attrs['util_max']:
+                        raise RuntimeError('Utilization-hint restoration readback failed')
+                elif (saved is None and pid in lease['applied'] and
+                      task['start'] >= lease['started_ticks'] and attrs['util_min'] == MINIMUM):
+                    # New threads inherited our process-owned hint.
+                    original = lease['tasks'][str(pid)]['attrs']['util_min']
+                    io.minimum(tid, original)
+                    if io.attrs(tid)['util_min'] != original:
+                        raise RuntimeError('Inherited hint restoration failed')
+            except OSError as error:
+                if not disappeared(error):
+                    raise
+    state['lease'] = None
+    state['stage'] = 'retired'
+    io.publish(state)
+
+
+def acquire(io, state, process):
+    pid = process['pid']
+    tasks = {}
+    selected = []
+    for tid in io.tasks(pid):
+        try:
+            task = io.task(pid, tid)
+            attrs = io.attrs(tid)
+        except OSError as error:
+            if disappeared(error):
+                continue
+            raise
+        tasks[str(tid)] = dict(task, attrs=attrs)
+        if (tid == pid or ':zfq' in task['comm']) and attrs['policy'] == 0 and attrs['util_min'] < MINIMUM <= attrs['util_max']:
+            selected.append(tid)
+    if io.process(pid) != process:
+        raise ProcessLookupError(errno.ESRCH, 'Compositor changed before hint admission')
+    state.update(stage='applying', lease={'process': process, 'tasks': tasks, 'applied': [],
+                 'started_ticks': int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))})
+    io.publish(state)
+    try:
+        for tid in selected:
+            saved = tasks[str(tid)]
+            try:
+                if io.task(pid, tid)['start'] != saved['start'] or io.attrs(tid) != saved['attrs']:
+                    state.setdefault('foreign_updates', []).append(tid)
+                    continue
+                state['lease']['applied'].append(tid)
+                io.publish(state)
+                io.minimum(tid, MINIMUM)
+                if io.attrs(tid)['util_min'] != MINIMUM:
+                    raise RuntimeError('Utilization-hint admission readback failed')
+            except OSError as error:
+                if not disappeared(error):
+                    raise
+        state['stage'] = 'active'
+        io.publish(state)
+    except BaseException as error:
+        state['first_error'] = state['first_error'] or repr(error)
+        io.publish(state)
+        try:
+            restore(io, state)
+        except BaseException as inverse:
+            state['inverse_error'] = repr(inverse)
+            io.publish(state)
+            raise
+        raise
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 2 or sys.argv[1] not in ('watch', 'restore'):
+        raise SystemExit('Root native-desktop policy entry point required')
+    sys.path.insert(0, '/usr/lib/tb132fu')
+    from boot_context import native_context
+    context = native_context()
+    if context['os'] != 'arch':
+        raise SystemExit('Native Arch context required')
+    BASE.mkdir(mode=0o700, exist_ok=True)
+    with (BASE / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        io = IO()
+        state = {'version': 1, 'boot_id': context['boot_id'], 'owner_pid': os.getpid(),
+                 'helper_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+                 'minimum': MINIMUM, 'stage': 'waiting', 'lease': None, 'first_error': None}
+        if STATE.exists():
+            prior = json.loads(STATE.read_text())
+            if prior['version'] != 1 or prior['boot_id'] != context['boot_id']:
+                raise RuntimeError('Policy-state identity mismatch')
+            restore(io, prior)
+        if sys.argv[1] == 'restore':
+            return
+        io.publish(state)
+        read_fd, write_fd = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+        signal.set_wakeup_fd(write_fd)
+        signal.signal(signal.SIGTERM, lambda *_: None)
+        signal.signal(signal.SIGINT, lambda *_: None)
+        pid_fd = None
+        try:
+            while True:
+                process = io.discover()
+                if process is None:
+                    if select.select([read_fd], [], [], 1)[0]:
+                        break
+                    continue
+                try:
+                    pid_fd = os.pidfd_open(process['pid'])
+                    acquire(io, state, process)
+                except OSError as error:
+                    if not disappeared(error):
+                        raise
+                    restore(io, state)
+                    if pid_fd is not None:
+                        os.close(pid_fd)
+                        pid_fd = None
+                    continue
+                ready = select.select([read_fd, pid_fd], [], [])[0]
+                restore(io, state)
+                os.close(pid_fd)
+                pid_fd = None
+                if read_fd in ready:
+                    break
+                state['stage'] = 'waiting'
+                io.publish(state)
+        finally:
+            restore(io, state)
+            if pid_fd is not None:
+                os.close(pid_fd)
+            signal.set_wakeup_fd(-1)
+            os.close(read_fd)
+            os.close(write_fd)
+
+
+if __name__ == '__main__':
+    main()

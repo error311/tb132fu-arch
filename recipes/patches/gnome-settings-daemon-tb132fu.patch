@@ -1,0 +1,193 @@
+diff --git a/plugins/power/gsd-power-manager.c b/plugins/power/gsd-power-manager.c
+index a905ccf7edc95849252c50cf2524b79073abab26..8301381b051cac41e740f80f058513c3c675db11 100644
+--- a/plugins/power/gsd-power-manager.c
++++ b/plugins/power/gsd-power-manager.c
+@@ -22,6 +22,7 @@
+ 
+ #include "config.h"
+ 
++#include <math.h>
+ #include <stdlib.h>
+ #include <string.h>
+ #include <glib/gi18n.h>
+@@ -176,10 +177,12 @@ struct _GsdPowerManager
+         GDBusProxy              *iio_proxy;
+         guint                    iio_proxy_watch_id;
+         gboolean                 ambient_norm_required;
++        gboolean                 ambient_tb132fu;
+         gdouble                  ambient_accumulator;
+         gdouble                  ambient_norm_value;
+         gint64                   ambient_update_last_time;
+         gint64                   ambient_set_last_time;
++        guint                    ambient_update_id;
+ 
+         /* Power Profiles */
+         GDBusProxy              *power_profiles_proxy;
+@@ -1360,6 +1363,8 @@ static void
+ iio_proxy_claim_light (GsdPowerManager *manager,
+                        gboolean         active)
+ {
++        if (!active)
++                g_clear_handle_id (&manager->ambient_update_id, g_source_remove);
+         if (manager->iio_proxy == NULL)
+                 return;
+         if (manager->light_claimed == !!active)
+@@ -2977,11 +2982,48 @@ logind_proxy_signal_cb (GDBusProxy  *proxy,
+         }
+ }
+ 
++/* TB132FU stock-product calibration, retained by the Pure Pixel display
++ * power overlay: lux 0/10/60/210/350/420/1000 maps to panel 32/32/51/77/153/214/255.
++ * Use the existing 2..255 native control range. Unlike normalization against
++ * the first sample, these points remain stable when starting in a dark room. */
++static double
++ambient_tb132fu_target (double lux)
++{
++        static const double levels[] = { 0, 10, 60, 210, 350, 420, 1000 };
++        static const double backlight[] = { 32, 32, 51, 77, 153, 214, 255 };
++        double raw = backlight[G_N_ELEMENTS (backlight) - 1];
++
++        for (guint i = 1; i < G_N_ELEMENTS (levels); i++) {
++                if (lux <= levels[i]) {
++                        double fraction = (lux - levels[i - 1]) / (levels[i] - levels[i - 1]);
++                        raw = backlight[i - 1] + fraction * (backlight[i] - backlight[i - 1]);
++                        break;
++                }
++        }
++        return (raw - 2.0) / 253.0;
++}
++
++/* Finish smoothing a changed reading even when the sensor's next value is
++ * identical and it emits no further property change. This source exists only
++ * while converging, with an active claimed sensor and an unblanked session. */
++static gboolean
++ambient_update_cb (gpointer user_data)
++{
++        GsdPowerManager *manager = user_data;
++
++        manager->ambient_update_id = 0;
++        if (manager->iio_proxy != NULL && manager->light_claimed &&
++            iio_proxy_should_claim_light (manager))
++                iio_proxy_changed (manager);
++        return G_SOURCE_REMOVE;
++}
++
+ static void
+ iio_proxy_changed (GsdPowerManager *manager)
+ {
+         g_autoptr (GVariant) val_has = NULL;
+         g_autoptr (GVariant) val_als = NULL;
++        g_autoptr (GVariant) val_unit = NULL;
+         gdouble ambient_last_absolute;
+         gdouble brightness;
+         gdouble alpha;
+@@ -3000,20 +3042,44 @@ iio_proxy_changed (GsdPowerManager *manager)
+         if (val_has == NULL || !g_variant_get_boolean (val_has))
+                 return;
+         val_als = g_dbus_proxy_get_cached_property (manager->iio_proxy, "LightLevel");
+-        if (val_als == NULL || g_variant_get_double (val_als) <= 0.f)
++        if (val_als == NULL)
+                 return;
+         ambient_last_absolute = g_variant_get_double (val_als);
++        if (!isfinite (ambient_last_absolute) || ambient_last_absolute < 0.f)
++                return;
+         g_debug ("Read absolute light level: %f", ambient_last_absolute);
+ 
+-        /* the user has asked to renormalize */
+-        if (manager->ambient_norm_required) {
+-                g_debug ("Normalizing light level");
++        val_unit = g_dbus_proxy_get_cached_property (manager->iio_proxy, "LightLevelUnit");
++        if (manager->ambient_tb132fu && val_unit != NULL &&
++            g_str_equal (g_variant_get_string (val_unit, NULL), "lux")) {
++                brightness = 100.0 * ambient_tb132fu_target (ambient_last_absolute);
++                if (manager->ambient_accumulator < 0.f)
++                        manager->ambient_accumulator = brightness;
++        } else if (ambient_last_absolute == 0.f) {
++                /* Zero lux is a valid dark-room reading. Keep the old handling
++                 * for unitless/vendor values, where zero may mean unavailable.
++                 * Wait for a positive reading before choosing a normalization
++                 * divisor, including when the sensor starts in darkness. */
++                if (val_unit == NULL ||
++                    !g_str_equal (g_variant_get_string (val_unit, NULL), "lux"))
++                        return;
++                brightness = 0.f;
++                if (manager->ambient_accumulator < 0.f)
++                        manager->ambient_accumulator = 0.f;
++        } else {
++                /* the user has asked to renormalize */
++                if (manager->ambient_norm_required) {
++                        g_debug ("Normalizing light level");
++
++                        manager->ambient_norm_value = ambient_last_absolute * GSD_AMBIENT_NORMALIZE_CONSTANT;
++                        if (manager->ambient_accumulator <= 0.f)
++                                manager->ambient_accumulator = 100.f / GSD_AMBIENT_NORMALIZE_CONSTANT;
+ 
+-                manager->ambient_norm_value = ambient_last_absolute * GSD_AMBIENT_NORMALIZE_CONSTANT;
+-                if (manager->ambient_accumulator <= 0.f)
+-                        manager->ambient_accumulator = 100.f / GSD_AMBIENT_NORMALIZE_CONSTANT;
++                        manager->ambient_norm_required = FALSE;
++                }
+ 
+-                manager->ambient_norm_required = FALSE;
++                brightness = ambient_last_absolute * 100.f / manager->ambient_norm_value;
++                brightness = CLAMP (brightness, 0.f, 100.f);
+         }
+ 
+         /* time-weighted constant for moving average */
+@@ -3025,10 +3091,6 @@ iio_proxy_changed (GsdPowerManager *manager)
+         manager->ambient_update_last_time = current_time;
+ 
+         /* calculate exponential weighted moving average */
+-        brightness = ambient_last_absolute * 100.f / manager->ambient_norm_value;
+-        brightness = MIN (brightness, 100.f);
+-        brightness = MAX (brightness, 0.f);
+-
+         manager->ambient_accumulator = (alpha * brightness) +
+                 (1.0 - alpha) * manager->ambient_accumulator;
+ 
+@@ -3044,6 +3106,12 @@ iio_proxy_changed (GsdPowerManager *manager)
+                                                   manager->ambient_accumulator / 100.0);
+                 manager->ambient_set_last_time = current_time;
+         }
++
++        if (fabs (manager->ambient_accumulator - brightness) > 0.1f &&
++            manager->ambient_update_id == 0)
++                manager->ambient_update_id = g_timeout_add (
++                        GSD_AMBIENT_SEND_UPDATE_INTERVAL / 1000,
++                        ambient_update_cb, manager);
+ }
+ 
+ static void
+@@ -3080,6 +3148,8 @@ iio_proxy_vanished_cb (GDBusConnection *connection,
+                        gpointer user_data)
+ {
+         GsdPowerManager *manager = GSD_POWER_MANAGER (user_data);
++        g_clear_handle_id (&manager->ambient_update_id, g_source_remove);
++        manager->light_claimed = FALSE;
+         g_clear_object (&manager->iio_proxy);
+ }
+ 
+@@ -3356,9 +3426,23 @@ gsd_power_manager_shutdown (GApplication *app)
+ static void
+ gsd_power_manager_init (GsdPowerManager *manager)
+ {
++        g_autofree char *compatible = NULL;
++        gsize size = 0;
++
+         manager->inhibit_lid_switch_fd = -1;
+         manager->inhibit_suspend_fd = -1;
+         manager->cancellable = g_cancellable_new ();
++        if (g_file_get_contents ("/sys/firmware/devicetree/base/compatible",
++                                 &compatible, &size, NULL)) {
++                for (gsize offset = 0; offset < size; ) {
++                        gsize length = strnlen (compatible + offset, size - offset);
++                        if (length == size - offset)
++                                break;
++                        if (g_str_equal (compatible + offset, "lenovo,tb132fu"))
++                                manager->ambient_tb132fu = TRUE;
++                        offset += length + 1;
++                }
++        }
+ }
+ 
+ /* returns new level */

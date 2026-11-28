@@ -1,0 +1,10 @@
+# Fitted keyboard: native desktop keys, with a real lock key for password users.
+evdev:input:b0018v17EFp613D*
+ KEYBOARD_KEY_c0224=esc
+ KEYBOARD_KEY_c0390=leftmeta
+ KEYBOARD_KEY_c0391=micmute
+ KEYBOARD_KEY_c0394=f11
+ KEYBOARD_KEY_c0395=f18
+ KEYBOARD_KEY_c038e=screenlock
+ KEYBOARD_KEY_c0070=brightnessdown
+ KEYBOARD_KEY_c006f=brightnessup

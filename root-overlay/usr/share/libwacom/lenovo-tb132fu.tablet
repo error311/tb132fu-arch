@@ -1,0 +1,17 @@
+# The fitted Goodix driver uses legacy beef:dead IDs and an unspecified input
+# bus. libwacom searches supported bus matches for such devices. Keep the exact
+# pen name so this entry cannot classify the sibling touchscreen as a tablet.
+[Device]
+Name=Lenovo TB132FU integrated pen
+ModelName=tb132fu-goodix
+DeviceMatch=i2c|beef|dead|goodix_ts,pen
+Class=ISDV4
+Width=153
+Height=256
+IntegratedIn=Display;System;
+Styli=0x0:0xffffd;
+
+[Features]
+Stylus=true
+Touch=false
+Reversible=false

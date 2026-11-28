@@ -1,0 +1,2 @@
+# The fitted Goodix sensor is mounted 90 degrees from native DSI landscape.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="goodix_ts", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 1 0 -1 0 1"

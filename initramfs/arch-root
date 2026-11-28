@@ -1,0 +1,121 @@
+#!/usr/lib/tb132fu/busybox sh
+# Called by PID 1. Only the explicitly identified removable MMC may be mounted.
+set -eu
+PATH=/usr/bin:/usr/lib/tb132fu/bin
+export PATH
+rescue() {
+    code=$?
+    printf 'ARCH ROOT first_error=%s; retain owned mounts/loop; no reset\n' "$code" >&2
+    while :; do
+        if [ -c /dev/ttyGS0 ]; then
+            setsid /usr/lib/tb132fu/bin/cttyhack /usr/lib/tb132fu/bin/sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1 || :
+        else
+            sleep 1
+        fi
+    done
+}
+trap rescue EXIT
+[ "$$" = 1 ] || { echo 'arch-root must remain PID 1' >&2; exit 1; }
+. /usr/lib/tb132fu/root-layout
+uuid=${1:-}
+case "$uuid" in ''|*[!A-Fa-f0-9-]*) echo 'Missing/invalid removable media UUID' >&2; exit 1 ;; esac
+[ ! -e /run/tb132fu/root-loop ] || { echo 'Root transaction already owns a loop' >&2; exit 1; }
+device=
+for part in /sys/class/block/mmcblk*p*; do
+    [ -e "$part/partition" ] || continue
+    # /sys/class/block entries are symlinks; resolve first to reach actual parent.
+    parent=$(dirname "$(readlink -f "$part")")
+    # The fitted MTK SD host reports removable=0 even for the external card.
+    # Authenticate the observed physical SD host and card type instead; never
+    # broaden this to an internal MMC/UFS or an arbitrary block device.
+    case "$parent" in /sys/devices/platform/11240000.mmc/mmc_host/*/*/block/mmcblk*) ;; *) continue ;; esac
+    [ "$(cat "$parent/device/type" 2>/dev/null)" = SD ] || continue
+    candidate=/dev/${part##*/}
+    [ "$(blkid -p -s UUID -o value "$candidate" 2>/dev/null)" = "$uuid" ] || continue
+    [ -z "$device" ] || { echo 'Ambiguous media UUID' >&2; exit 1; }
+    device=$candidate
+done
+[ -n "$device" ] || { echo 'Selected removable MMC not present' >&2; exit 1; }
+[ "$(blkid -p -s TYPE -o value "$device")" = exfat ] || { echo 'Expected qualified exFAT container' >&2; exit 1; }
+mkdir -p /run/initramfs
+mount -i -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run/initramfs
+# Own a private child, independently of distro rules for /run/initramfs itself.
+mkdir -m 0700 /run/initramfs/backing
+mkdir -p /run/initramfs/backing/media /run/initramfs/state /run/initramfs/usr /run/initramfs/lib /run/initramfs/dev /run/initramfs/proc /run/initramfs/sys /run/initramfs/run /run/initramfs/oldroot /run/initramfs/etc /newroot
+printf 'ID=tb132fu-arch-exitrd\n' > /run/initramfs/etc/initrd-release
+# A separate tmpfs keeps the media mount reachable after systemd's exitrd pivot.
+cp -a /usr/bin /usr/lib /run/initramfs/usr/
+cp -a /lib/ld-linux-aarch64.so.1 /run/initramfs/lib/
+cp /usr/lib/tb132fu/shutdown /run/initramfs/shutdown
+chmod 755 /run/initramfs/shutdown
+printf '%s\n' "$ROOT_UUID" > /run/initramfs/state/root-uuid
+printf '%s\n' "$uuid" > /run/initramfs/state/media-uuid
+printf '%s\n' "$device" > /run/initramfs/state/media-device
+# The containing tree and active root image remain behind our root-only child.
+# Only its Shared subdirectory is published to desktop users by the rootfs.
+mount -i -t exfat -o rw,nosuid,nodev,noexec,uid=0,gid=0,dmask=0000,fmask=0111 "$device" /run/initramfs/backing/media
+image=/run/initramfs/backing/media/$IMAGE_REL
+[ -f "$image" ] && [ ! -L "$image" ] || { echo 'Root image missing or symlinked' >&2; exit 1; }
+[ "$(readlink -f "$image")" = "$image" ] || { echo 'Root image path escapes selected container' >&2; exit 1; }
+[ "$(blkid -p -s UUID -o value "$image")" = "$ROOT_UUID" ] || { echo 'Wrong root image UUID' >&2; exit 1; }
+[ -z "$(losetup --associated "$image")" ] || { echo 'Backing image already owned by another loop' >&2; exit 1; }
+loop=$(losetup --find --show "$image")
+case "$loop" in /dev/loop[0-9]*) ;; *) echo 'Unexpected loop device' >&2; exit 1 ;; esac
+printf '%s\n' "$loop" > /run/initramfs/state/loop
+printf '%s\n' "$loop" > /run/tb132fu/root-loop
+# On any following failure, leave owned backing attached for diagnosis. No reset,
+# lazy unmount, unknown-device detach or synthetic successful retirement.
+[ "$(blkid -p -s UUID -o value "$loop")" = "$ROOT_UUID" ] || { echo 'Wrong attached root UUID' >&2; exit 1; }
+# Check only our unmounted ext4 image, before it becomes the writable root.
+# Preen permits normal journal recovery; uncorrected errors retain the backing
+# and enter rescue. A reboot-required result must never trigger a private reset.
+fsck_log=/run/initramfs/state/root-fsck.log
+fsck_started=0
+check_owned_ext4() {
+    fsck_started=1
+    /usr/bin/e2fsck -p "$loop"
+}
+if check_owned_ext4 > "$fsck_log" 2>&1; then
+    fsck_status=0
+else
+    fsck_status=$?
+    # A failed report open must not look like e2fsck's corrected-errors code1.
+    # No checker ran in that case; use the existing console without a report.
+    if [ "$fsck_started" = 0 ]; then
+        if check_owned_ext4; then fsck_status=0; else fsck_status=$?; fi
+    fi
+fi
+cat "$fsck_log" 2>/dev/null || :
+case "$fsck_status" in
+    0|1) ;;
+    *) printf 'ARCH ROOT ext4 check refused rc=%s\n' "$fsck_status" >&2; exit "$fsck_status" ;;
+esac
+mount -i -t ext4 -o rw,noatime "$loop" /newroot
+[ -x /newroot/usr/lib/systemd/systemd ] || { echo 'Native systemd missing' >&2; exit 1; }
+[ "$(cat /newroot/etc/hostname)" = tb132fu-arch ] || { echo 'Wrong root contents' >&2; exit 1; }
+if [ -e /usr/lib/tb132fu/common-kernel.manifest ] ||
+        [ -L /usr/lib/tb132fu/common-kernel.manifest ]; then
+    . /usr/lib/tb132fu/native-context
+    generation=${TB132FU_BOOT_GENERATION:-development}
+    nonce=${TB132FU_BOOT_NONCE:-}
+    selection_source=${TB132FU_BOOT_SOURCE:-explicit}
+    if [ -z "$nonce" ]; then
+        count=0
+        for token in $(cat /proc/cmdline); do
+            case "$token" in tb132fu_diag.attempt=*) nonce=${token#*=}; count=$((count + 1)) ;; esac
+        done
+        [ "$count" = 1 ] || { echo 'Ambiguous native boot nonce' >&2; exit 1; }
+    fi
+    tb132fu_publish_native_context "$ROOT_UUID" "$uuid" "$generation" "$nonce" "$selection_source"
+else
+    # Existing explicit-root development images remain supported. A file-based
+    # selection may never enter native services without the trusted kernel record.
+    found=0
+    for token in $(cat /proc/cmdline); do
+        case "$token" in tb132fu.arch=root) found=$((found + 1)) ;; esac
+    done
+    [ "$found" = 1 ] || { echo 'Missing trusted native kernel manifest' >&2; exit 1; }
+fi
+mkdir -p /newroot/run /newroot/proc /newroot/sys /newroot/dev
+mount --move /run /newroot/run
+exec switch_root /newroot /usr/lib/systemd/systemd

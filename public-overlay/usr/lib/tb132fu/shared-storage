@@ -1,0 +1,60 @@
+#!/usr/bin/python3
+"""Publish only the shared-data folder of the already admitted SD container."""
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+
+from boot_context import native_context
+
+
+def main():
+    if os.geteuid() != 0:
+        raise RuntimeError('root service required')
+    context = native_context()
+    if not context or context.get('source') == 'legacy-cmdline':
+        raise RuntimeError('authenticated native media context required')
+    private = Path('/run/initramfs/backing')
+    owner = private.lstat()
+    if (not stat.S_ISDIR(owner.st_mode) or owner.st_uid != 0 or
+            stat.S_IMODE(owner.st_mode) != 0o700):
+        raise RuntimeError('the root-image container is not private')
+    media = private / 'media'
+    record = json.loads(subprocess.check_output([
+        '/usr/bin/findmnt', '--json', '--mountpoint', str(media),
+        '--output', 'SOURCE,FSTYPE,UUID,OPTIONS'], text=True))['filesystems']
+    if len(record) != 1:
+        raise RuntimeError('ambiguous admitted media mount')
+    mount = record[0]
+    options = set(mount['options'].split(','))
+    if (mount['fstype'] != 'exfat' or mount['uuid'] != context['media_uuid'] or
+            not {'rw', 'nosuid', 'nodev', 'noexec', 'dmask=0000', 'fmask=0111'} <= options):
+        raise RuntimeError('shared-data mount identity or permissions differ')
+    source = Path(mount['source'])
+    physical = Path('/sys/class/block') / source.name
+    if (source.parent != Path('/dev') or
+            not str(physical.resolve(strict=True)).startswith('/sys/devices/platform/11240000.mmc/')):
+        raise RuntimeError('shared storage is not the fitted external SD card')
+    fd = os.open(media, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        try:
+            os.mkdir('Shared', 0o777, dir_fd=fd)
+            os.fsync(fd)
+        except FileExistsError:
+            pass
+        shared = os.open('Shared', os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW |
+                         os.O_CLOEXEC, dir_fd=fd)
+        try:
+            current = os.fstat(shared)
+            if current.st_dev != os.fstat(fd).st_dev or stat.S_IMODE(current.st_mode) != 0o777:
+                raise RuntimeError('shared-data directory permissions differ')
+        finally:
+            os.close(shared)
+    finally:
+        os.close(fd)
+    print('TB132FU shared SD data ready: SD:/Shared -> /media/SharedSD', flush=True)
+
+
+if __name__ == '__main__':
+    main()

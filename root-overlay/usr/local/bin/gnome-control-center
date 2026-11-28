@@ -1,0 +1,11 @@
+#!/bin/sh
+# Temporary, Settings-only workaround for the reproduced GTK GL Keyboard-page
+# stall on the experimental Mali/Zink stack. The compositor remains accelerated.
+# Keep the same GPU selection as the desktop; Cairo remains the UI workaround.
+if [ -r /etc/tb132fu/native-graphics.env ]; then
+    set -a
+    . /etc/tb132fu/native-graphics.env
+    set +a
+fi
+export GSK_RENDERER=cairo
+exec /usr/bin/gnome-control-center "$@"

@@ -1,0 +1,83 @@
+diff --git a/panels/system/about/cc-about-page.c b/panels/system/about/cc-about-page.c
+index 3f006ada0c62a07c84421b4541769bb61a0f6fe4..ff88ae4ad47a7eb7ebf3f53da0157ac4567c74a8 100644
+--- a/panels/system/about/cc-about-page.c
++++ b/panels/system/about/cc-about-page.c
+@@ -180,7 +180,9 @@ get_renderer_from_helper (const char **env)
+ {
+     int status;
+     char *argv[] = { LIBEXECDIR "/gnome-control-center-print-renderer", NULL };
+-    g_auto(GStrv) envp = NULL;
++    /* Keep the selected session GPU stack for the default renderer. Explicit
++     * Switcheroo GPU probes still use the original minimal environment. */
++    g_auto(GStrv) envp = env == NULL ? g_get_environ () : NULL;
+     g_autofree char *renderer = NULL;
+     g_autoptr(GError) error = NULL;
+     /* Environment variables that are needed to run the helper on X11 and Wayland */
+@@ -527,6 +529,27 @@ get_kernel_version_string ()
+     return g_strdup_printf ("%s %s", kernel_name, kernel_release);
+ }
+ 
++/* ARM64 /proc/cpuinfo identifies cores by implementer and part rather than
++ * an x86-style model-name field. Use those identities when libgtop has no name. */
++static const char *
++get_arm_cpu_model (GHashTable *values)
++{
++    const char *implementer = g_hash_table_lookup (values, "CPU implementer");
++    const char *part = g_hash_table_lookup (values, "CPU part");
++
++    if (!implementer || !part || g_ascii_strtoull (implementer, NULL, 0) != 0x41)
++        return NULL;
++
++    switch (g_ascii_strtoull (part, NULL, 0)) {
++    case 0xd05:
++        return "ARM Cortex-A55";
++    case 0xd41:
++        return "ARM Cortex-A78";
++    default:
++        return NULL;
++    }
++}
++
+ char *
+ get_cpu_info ()
+ {
+@@ -553,6 +576,8 @@ get_cpu_info ()
+             model = g_hash_table_lookup (info->cpuinfo[i].values, keys[j]);
+         }
+ 
++        if (model == NULL)
++            model = (char *) get_arm_cpu_model (info->cpuinfo[i].values);
+         if (model == NULL)
+             continue;
+ 
+diff --git a/panels/system/about/info-cleanup.c b/panels/system/about/info-cleanup.c
+index da70cd175bc6320ea16a815a365da5fbabea83cb..50f5aa95b142509081c6709c2ed3da1c76baf8c5 100644
+--- a/panels/system/about/info-cleanup.c
++++ b/panels/system/about/info-cleanup.c
+@@ -33,6 +33,7 @@ prettify_info (const char *info)
+ {
+     g_autofree char *escaped = NULL;
+     g_autofree gchar *pretty = NULL;
++    g_autofree gchar *zink_device = NULL;
+     int i;
+     static const ReplaceStrings rs[] = {
+         { "Mesa DRI ", "" },
+@@ -51,6 +52,18 @@ prettify_info (const char *info)
+     if (*info == '\0')
+         return NULL;
+ 
++    /* Unwrap Zink before removing Mesa suffixes, so a nested suffix cannot
++     * hide the real GPU name along with its Vulkan wrapper. */
++    if (g_str_has_prefix (info, "zink Vulkan ")) {
++        const char *start = strchr (info, '(');
++        const char *end = strrchr (info, ')');
++        if (start && end && end > start + 1) {
++            zink_device = g_strndup (start + 1, end - start - 1);
++            info = zink_device;
++        }
++    }
++
++
+     escaped = g_markup_escape_text (info, -1);
+     pretty = g_strdup (g_strstrip (escaped));
+ 

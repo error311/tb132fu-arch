@@ -1,0 +1,15 @@
+[org.gnome.desktop.wm.keybindings]
+toggle-fullscreen=['F11']
+
+[org.gnome.mutter.keybindings]
+toggle-tiled-left=['<Super>Left', 'XF86Launch9']
+
+[org.gnome.shell]
+enabled-extensions=['fluid-refresh@tb132fu.purepixel']
+
+[org.gnome.settings-daemon.plugins.media-keys]
+power=['XF86PowerOff']
+power-static=[]
+
+[org.gnome.settings-daemon.plugins.power]
+power-button-action='suspend'

@@ -1,0 +1,143 @@
+#!/usr/lib/tb132fu/busybox sh
+# The original Android PID 1 is preserved byte-for-byte as /init.android.
+PATH=/usr/bin:/usr/lib/tb132fu/bin
+export PATH
+mkdir -p /proc /sys
+owned_proc=0
+owned_sys=0
+owned_dev=0
+owned_run=0
+fail_early() {
+    printf 'ARCH early first_error=%s; stopped; no automatic reboot\n' "$*" >&2
+    while :; do sleep 1; done
+}
+if ! mountpoint -q /proc; then
+    mount -i -t proc proc /proc || exec /init.android "$@"
+    owned_proc=1
+fi
+if ! mountpoint -q /sys; then
+    if ! mount -i -t sysfs sysfs /sys; then
+        [ "$owned_proc" = 0 ] || umount /proc || fail_early android-proc-retirement
+        exec /init.android "$@"
+    fi
+    owned_sys=1
+fi
+android() {
+    [ "$owned_run" = 0 ] || umount /run || fail_early android-run-retirement
+    [ "$owned_dev" = 0 ] || umount /dev || fail_early android-dev-retirement
+    [ "$owned_sys" = 0 ] || umount /sys || fail_early android-sys-retirement
+    [ "$owned_proc" = 0 ] || umount /proc || fail_early android-proc-retirement
+    exec /init.android "$@"
+}
+if [ -x /usr/lib/tb132fu/boot-request ] &&
+        [ -f /usr/lib/tb132fu/common-kernel.manifest ] &&
+        [ -f /usr/lib/tb132fu/request-root ]; then
+    answer=$(/usr/lib/tb132fu/select-boot /proc/cmdline /proc/device-tree/chosen/atag,boot --normal-request) || answer=android
+else
+    answer=$(/usr/lib/tb132fu/select-boot /proc/cmdline /proc/device-tree/chosen/atag,boot) || answer=android
+fi
+selection=${answer%% *}
+media_uuid=
+case "$answer" in 'root '*) media_uuid=${answer#* } ;; esac
+case "$selection" in root|probe|request) ;; *) android "$@" ;; esac
+
+report() {
+    printf '%s\n' "$*"
+    if [ -c /dev/kmsg ]; then printf '<5>TB132FU_ARCH %s\n' "$*" > /dev/kmsg || :; fi
+    if [ -c /dev/pmsg0 ]; then printf 'TB132FU_ARCH %s\n' "$*" > /dev/pmsg0 || :; fi
+}
+mkdir -p /dev /run || fail_early native-directories
+if ! mountpoint -q /dev; then
+    mount -i -t devtmpfs devtmpfs /dev || fail_early devtmpfs
+    owned_dev=1
+fi
+if ! mountpoint -q /run; then
+    mount -i -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run || fail_early run-tmpfs
+    owned_run=1
+fi
+mkdir -p /run/tb132fu || fail_early native-runtime
+usb_started=0
+start_usb() {
+    [ "$usb_started" = 0 ] || return 0
+    usb_started=1
+    if /usr/lib/tb132fu/usb-diagnostics > /run/tb132fu/usb-start.log 2>&1; then
+        usb_status=0
+    else
+        usb_status=$?
+    fi
+    cat /run/tb132fu/usb-start.log
+    report "USB startup result=$usb_status"
+    if [ "$usb_status" != 0 ]; then
+        while IFS= read -r line; do report "USB first observation: $line"; done < /run/tb132fu/usb-start.log
+    fi
+}
+
+rescue() {
+    start_usb
+    if [ "$*" = probe-complete ]; then
+        report 'ARCH PROBE COMPLETE: diagnostic console ready'
+    else
+        report "ARCH FIRST FAILURE: $*"
+        printf '%s\n' "$*" > /run/tb132fu/first-error
+    fi
+    printf 'No automatic reboot. Use the serial shell or manual bootloader recovery.\n'
+    while :; do
+        if [ -c /dev/ttyGS0 ]; then
+            setsid /usr/lib/tb132fu/bin/cttyhack /usr/lib/tb132fu/bin/sh < /dev/ttyGS0 > /dev/ttyGS0 2>&1
+        else
+            sleep 1
+        fi
+    done
+}
+
+if [ "$selection" = request ]; then
+    . /usr/lib/tb132fu/native-context
+    if ! tb132fu_read_kernel_identity; then
+        report 'Arch request kernel identity refused; Android fallback'
+        android "$@"
+    fi
+    if [ -x /usr/lib/tb132fu/support-verify ] &&
+            [ -f /usr/lib/tb132fu/support-update.py ]; then
+        support_elf=$(/usr/lib/tb132fu/support-verify kernel-id) || {
+            report 'Support update kernel notes unavailable; Android fallback'
+            android "$@"
+        }
+        if /usr/bin/python3 -I -S -B /usr/lib/tb132fu/support-update.py \
+                --image "$image" --elf "$support_elf" --btf "$btf"; then
+            android "$@"
+        else
+            support_status=$?
+            case "$support_status" in
+                3) : ;;  # No support request: keep the original Arch selector.
+                4) android "$@" ;;  # Failed work, all backing retired.
+                *) rescue support-update-retirement ;;
+            esac
+        fi
+    fi
+    . /usr/lib/tb132fu/request-root
+    if tb132fu_try_root_request "$image"; then
+        selection=root
+        media_uuid=$TB132FU_NATIVE_MEDIA
+    else
+        request_status=$?
+        case "$request_status" in
+            3) android "$@" ;;
+            *) rescue request-preflight-retirement ;;
+        esac
+    fi
+fi
+
+# USB/console setup belongs only to admitted Arch or a retained rescue. Keep
+# Android fallback free of gadget mutations and open devtmpfs console handles.
+mkdir -p /dev/pts
+mountpoint -q /dev/pts || mount -i -t devpts devpts /dev/pts || printf 'devpts observation incomplete\n' >&2
+if [ -c /dev/console ]; then exec > /dev/console 2>&1; fi
+report "TB132FU Arch early userspace; selected=$selection"
+start_usb
+
+if [ "$selection" = root ]; then
+    exec /usr/lib/tb132fu/arch-root "$media_uuid"
+    # A successful arch-root never returns: systemd becomes PID 1.
+    rescue unexpected-root-return
+fi
+rescue probe-complete

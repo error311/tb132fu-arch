@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.ext4
+*.img
+*.cpio.gz
+*.tar*
+*.ko

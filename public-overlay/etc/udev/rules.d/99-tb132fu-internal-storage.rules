@@ -1,0 +1,5 @@
+# Android internal flash is not portable desktop storage.
+SUBSYSTEM=="block", KERNELS=="11270000.ufshci", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
+# The external card backs the running root. Its safe shared-data view is
+# published separately; never offer to eject or format the active container.
+SUBSYSTEM=="block", KERNELS=="11240000.mmc", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"

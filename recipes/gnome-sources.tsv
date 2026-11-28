@@ -1,0 +1,4 @@
+project	upstream_source_archive	upstream_sha256	patched_tree	patch
+gnome-control-center	https://download.gnome.org/sources/gnome-control-center/51/gnome-control-center-51.1.tar.xz	1054976c2f1977f770ba134b872f547c89db7005e4422f09a96d521379c083cb	fdbf1bdf7c45a9c1d1423c6b4d95ddbe4b11a384	recipes/patches/gnome-control-center-tb132fu.patch
+gnome-shell	https://download.gnome.org/sources/gnome-shell/51/gnome-shell-51.1.tar.xz	c1eb08d9651a567ed5d9b2791371f1898e657cf45e75e1d88adefbab807977d6	c075f198e1ecf9fc200fdc4abb079ed7a475bfd8	recipes/patches/gnome-shell-tb132fu.patch
+gnome-settings-daemon	https://download.gnome.org/sources/gnome-settings-daemon/51/gnome-settings-daemon-51.1.tar.xz	e7de8d30ae2d63c7a9a21f8f0247219275cbc1d7f5ed09205e4a47642666f6ae	5bf084bb0b71f7ae2be5c796a7807f107d763fa7	recipes/patches/gnome-settings-daemon-tb132fu.patch

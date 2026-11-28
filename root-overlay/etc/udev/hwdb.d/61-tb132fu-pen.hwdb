@@ -1,0 +1,8 @@
+# TB132FU integrated Goodix digitizer: raw portrait axes 1536x2560 over the
+# fitted approximately 146x244 mm panel. The integer evdev unit is quantized
+# to a common 10 units/mm, preserving the native axis aspect ratio. Supplying
+# the missing resolution lets libinput admit the tablet; ranges stay intact.
+evdev:name:goodix_ts,pen:*
+ EVDEV_ABS_00=::10
+ EVDEV_ABS_01=::10
+

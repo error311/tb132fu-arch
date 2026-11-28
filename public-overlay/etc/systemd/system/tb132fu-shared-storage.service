@@ -1,0 +1,11 @@
+[Unit]
+Description=Prepare shared SD data without exposing the active Arch root image
+ConditionPathExists=/run/tb132fu/boot-context.json
+After=local-fs.target
+Before=media-SharedSD.mount
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/tb132fu/shared-storage
+RemainAfterExit=yes
+TimeoutStartSec=10

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Restart into Pure Pixel
+Comment=Return to Pure Pixel Android with a normal restart
+Exec=/usr/bin/gnome-session-quit --reboot
+TryExec=/usr/bin/gnome-session-quit
+Icon=tb132fu-purepixel
+Terminal=false
+StartupNotify=false
+OnlyShowIn=GNOME;
+Categories=System;
+Keywords=Android;Pure Pixel;Restart;Reboot;

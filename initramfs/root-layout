@@ -1,0 +1,5 @@
+# Shared development-root layout, sourced only from the packaged initramfs.
+# The choice file never supplies a path or an executable.
+ROOT_UUID=55096d50-3186-4710-93e2-cbf86146526f
+IMAGE_REL=arch/tb132fu/a01/rootfs.ext4
+REQUEST_REL=arch/tb132fu/boot

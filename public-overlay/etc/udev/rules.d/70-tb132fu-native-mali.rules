@@ -1,0 +1,2 @@
+# The active local greeter/user gets GPU access; other users need video membership.
+SUBSYSTEM=="misc", KERNEL=="mali[0-9]*", GROUP="video", MODE="0660", TAG+="uaccess"

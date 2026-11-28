@@ -1,0 +1,16 @@
+#!/usr/bin/gjs
+const Gio = imports.gi.Gio;
+const GLib = imports.gi.GLib;
+if (ARGV.length !== 1 || !['blank', 'toggle'].includes(ARGV[0]))
+    throw new Error('Usage: screen-power blank|toggle');
+const bus = Gio.DBus.session;
+// Direct development sessions have no GDM ScreenShield. Use Mutter's real
+// display-power property; keep the session and all native system PM unchanged.
+const args = ['org.gnome.Mutter.DisplayConfig', '/org/gnome/Mutter/DisplayConfig',
+    'org.freedesktop.DBus.Properties'];
+const iface = 'org.gnome.Mutter.DisplayConfig';
+const current = bus.call_sync(...args, 'Get', new GLib.Variant('(ss)', [iface, 'PowerSaveMode']),
+    new GLib.VariantType('(v)'), Gio.DBusCallFlags.NONE, 3000, null).deep_unpack()[0].deep_unpack();
+const mode = ARGV[0] === 'blank' || current === 0 ? 3 : 0;
+bus.call_sync(...args, 'Set', new GLib.Variant('(ssv)', [iface, 'PowerSaveMode', new GLib.Variant('i', mode)]),
+    null, Gio.DBusCallFlags.NONE, 3000, null);

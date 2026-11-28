@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+"""Publish the fitted detachable keyboard's physical state as SW_TABLET_MODE.
+
+The K52-compatible HID connection report removes/readds the real keyboard input
+endpoint, while the separate I2C touchpad remains registered. Use that existing
+cached input lifetime; never poll a disconnected I2C device or power supplier.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import time
+
+import libevdev
+import pyudev
+
+RUNTIME = Path('/run/tb132fu-tablet-mode')
+NAME = 'TB132FU detachable keyboard tablet mode'
+
+
+def keyboard_present():
+    for path in Path('/sys/class/input').glob('event*'):
+        device = path / 'device'
+        try:
+            ids = [(device / 'id' / key).read_text().strip().lower()
+                   for key in ('bustype', 'vendor', 'product')]
+            if ids == ['0018', '17ef', '613d'] and 'Keyboard' in (device / 'name').read_text():
+                return True
+        except FileNotFoundError:
+            # A concurrent input remove is a normal attach-state transition.
+            continue
+    return False
+
+
+def main():
+    if os.geteuid() != 0:
+        raise SystemExit('Native tablet mode provider requires root')
+    from boot_context import native_context
+    context = native_context()
+    if not context:
+        raise SystemExit('Native Arch boot context required')
+    RUNTIME.mkdir(mode=0o755, parents=True, exist_ok=True)
+    lock = (RUNTIME / 'owner.lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    monitor = pyudev.Monitor.from_netlink(pyudev.Context())
+    monitor.filter_by(subsystem='input')
+    monitor.start()
+    device = libevdev.Device()
+    device.name = NAME
+    device.id = {'bustype': 0x06, 'vendor': 0x17ef, 'product': 0x613d, 'version': 1}
+    device.enable(libevdev.EV_SW.SW_TABLET_MODE)
+    output = device.create_uinput_device()
+    previous = None
+    stopping = False
+
+    def stop(_signal, _frame):
+        nonlocal stopping
+        stopping = True
+
+    signal_r, signal_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(signal_w)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    def publish():
+        nonlocal previous
+        present = keyboard_present()
+        if present == previous:
+            return
+        tablet = not present
+        output.send_events([
+            libevdev.InputEvent(libevdev.EV_SW.SW_TABLET_MODE, int(tablet)),
+            libevdev.InputEvent(libevdev.EV_SYN.SYN_REPORT, 0),
+        ])
+        state = dict(version=1, boot_id=context['boot_id'], owner_pid=os.getpid(),
+                     physical_keyboard_present=present, tablet_mode=tablet,
+                     source='fitted HID keyboard endpoint from physical report0x06')
+        temporary = RUNTIME / 'state.new'
+        with temporary.open('w') as stream:
+            json.dump(state, stream)
+            stream.write('\n')
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(RUNTIME / 'state.json')
+        print(json.dumps(state), flush=True)
+        previous = present
+
+    publish()
+    poller = select.poll()
+    poller.register(monitor.fileno(), select.POLLIN)
+    poller.register(signal_r, select.POLLIN)
+    pending_until = None
+    try:
+        while not stopping:
+            timeout = -1 if pending_until is None else max(0, int((pending_until - time.monotonic()) * 1000))
+            for _fd, flags in poller.poll(timeout):
+                if _fd == signal_r:
+                    os.read(signal_r, 4096)
+                    continue
+                if flags & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+                    raise RuntimeError('Input device notification transport lost')
+                while monitor.poll(timeout=0) is not None:
+                    pass
+                # Coalesce kernel endpoint withdrawal/publication on real
+                # connection/resume events. No periodic hardware polling.
+                pending_until = time.monotonic() + .2
+            if pending_until is not None and time.monotonic() >= pending_until:
+                publish()
+                pending_until = None
+    finally:
+        # Closing only our uinput owner removes the virtual switch. Real HID,
+        # touchscreen and their physical resources remain with the kernel.
+        del output
+        signal.set_wakeup_fd(-1)
+        os.close(signal_r)
+        os.close(signal_w)
+        try:
+            (RUNTIME / 'state.json').unlink()
+        except FileNotFoundError:
+            pass
+
+
+if __name__ == '__main__':
+    main()

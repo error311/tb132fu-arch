@@ -1,0 +1,150 @@
+#!/usr/bin/python3
+"""Own the fitted ordinary CPU idle policy; system suspend is separate."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+
+CONTROL = Path('/sys/module/cpuidle_psci/parameters/fitted_cpu_idle_background')
+RUNTIME = Path('/run/tb132fu-cpu-idle')
+MAX_U64 = (1 << 64) - 1
+
+
+def fields(raw):
+    result = {}
+    for item in raw.split():
+        key, value = item.split('=', 1)
+        if key in result:
+            raise ValueError('duplicate idle field: ' + key)
+        result[key] = int(value, 0)
+    return result
+
+
+class Sysfs:
+    def read(self):
+        return fields(CONTROL.read_text())
+
+    def write(self, command):
+        if command not in ('0', 'mcusys:auto'):
+            raise ValueError('unapproved idle request')
+        payload = (command + '\n').encode()
+        fd = os.open(CONTROL, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            if os.write(fd, payload) != len(payload):
+                raise OSError('incomplete idle policy write')
+        finally:
+            os.close(fd)
+
+
+def status(io):
+    row = io.read()
+    if (row.get('version') != 1 or row.get('registered') != 1 or
+            row.get('snapshot_ret') != 0 or row.get('error') != 0):
+        raise RuntimeError('idle provider unavailable or failed: ' + str(row))
+    return row
+
+
+def stopped(io):
+    # OFF is an operation, not an assumed initial state. The kernel retires
+    # this policy independently of a healthy camera or other current owner.
+    io.write('0')
+    row = status(io)
+    if row.get('enabled') != 0:
+        raise RuntimeError('idle policy STOP not established: ' + str(row))
+    return row
+
+
+def start(io, owned):
+    row = status(io)
+    if row.get('enabled'):
+        if owned and row.get('policy_deadline_ns') == MAX_U64:
+            return row
+        raise RuntimeError('another idle policy is active; left unchanged')
+    stopped(io)
+    try:
+        io.write('mcusys:auto')
+        row = status(io)
+        if (row.get('enabled') != 1 or
+                row.get('policy_deadline_ns') != MAX_U64):
+            raise RuntimeError('persistent idle eligibility not published: ' + str(row))
+        # maximum can be zero during an ordinary busy/cooling deferral.
+        return row
+    except BaseException as first:
+        try:
+            stopped(io)
+        except BaseException as cleanup:
+            raise RuntimeError(f'{first}; STOP also failed: {cleanup}') from first
+        raise
+
+
+def publish(path, data):
+    temporary = path.with_name(path.name + '.new-' + str(os.getpid()))
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w') as output:
+        json.dump(data, output)
+        output.write('\n')
+        output.flush()
+        os.fsync(output.fileno())
+    os.replace(temporary, path)
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ('start', 'stop', 'status'):
+        raise SystemExit('Usage: cpu-idle-init start|stop|status')
+    if os.geteuid() != 0:
+        raise SystemExit('root required')
+    if b'lenovo,tb132fu\0' not in Path('/proc/device-tree/compatible').read_bytes():
+        raise SystemExit('unexpected hardware')
+    from boot_context import native_operation_allowed
+    boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    digest = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    RUNTIME.mkdir(mode=0o700, exist_ok=True)
+    with (RUNTIME / 'lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        state = RUNTIME / 'state.json'
+        prior = json.loads(state.read_text()) if state.exists() else {}
+        owned = (prior.get('boot_id') == boot and prior.get('helper_sha256') == digest
+                 and prior.get('owned') is True)
+        if not native_operation_allowed(sys.argv[1], owned):
+            raise SystemExit('native Arch root required')
+        io = Sysfs()
+        command = sys.argv[1]
+        if command == 'status':
+            print(json.dumps(dict(boot_id=boot, owned=owned, policy=status(io))), flush=True)
+            return
+        if command == 'stop':
+            row = io.read()
+            if row.get('enabled') and (not owned or
+                    row.get('policy_deadline_ns') != MAX_U64):
+                raise RuntimeError('unowned idle policy; left unchanged')
+        elif not owned and not status(io).get('enabled'):
+            # Keep the exact owner intent if AUTO partially publishes and its
+            # inverse fails. A failed service must still be able to retire it.
+            publish(state, dict(boot_id=boot, helper_sha256=digest, owned=True,
+                                stage='starting', request='mcusys:auto'))
+        claimed = False
+        try:
+            row = start(io, owned) if command == 'start' else stopped(io)
+            claimed = command == 'start'
+            result = dict(boot_id=boot, helper_sha256=digest, owned=claimed,
+                          request='mcusys:auto', policy=row,
+                          stage='configured' if claimed else 'retired')
+            publish(state, result)
+        except BaseException as first:
+            if claimed:
+                try:
+                    stopped(io)
+                except BaseException as cleanup:
+                    raise RuntimeError(f'{first}; STOP also failed: {cleanup}') from first
+            raise
+        # The committed state and kernel operation do not depend on a log pipe.
+        try:
+            print(json.dumps(result), flush=True)
+        except OSError:
+            pass
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Software-only Arch support summary; optional package-owned file readback."""
+import argparse,hashlib,json,stat,subprocess
+from pathlib import Path
+p=argparse.ArgumentParser();p.add_argument("--check-owned",action="store_true");a=p.parse_args()
+def sha(path):
+ with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
+metadata=Path("/usr/share/purepixel")
+contract=json.loads((metadata/"kernel-contract.json").read_text())
+release=json.loads((metadata/"image-release.json").read_text())
+platform=json.loads((metadata/"platform-profile.json").read_text())
+summary={"version":1,"image_build":release["build_id"],"support_update":release.get("support_update",{}).get("id",""),"kernel_contract":contract,"graphics_kernel_image_sha256":platform["graphics_runtime"]["kernel_image_sha256"],"checked_owned_files":0,"errors":[]}
+summary["packages"]=subprocess.check_output(["/usr/bin/pacman","-Q","purepixel-tb132fu-kernel-support","purepixel-tb132fu-mesa-runtime","purepixel-tb132fu-platform"],text=True).splitlines()
+if a.check_owned:
+ index=metadata/"kernel-files.json"
+ if sha(index)!=contract.get("files_manifest_sha256"):summary["errors"].append("Kernel file index does not match its support contract")
+ else:
+  owned=json.loads(index.read_text())
+  for row in owned["files"]:
+   path=Path("/")/row["path"]
+   try:
+    mode=path.lstat()
+    if not stat.S_ISREG(mode.st_mode) or mode.st_size!=row["bytes"] or sha(path)!=row["sha256"]:summary["errors"].append(row["path"])
+   except OSError:summary["errors"].append(row["path"])
+   summary["checked_owned_files"]+=1
+ for name,value in platform["files_sha256"].items():
+  path=Path("/")/name
+  try:
+   if not path.is_file() or path.is_symlink() or sha(path)!=value:summary["errors"].append(name)
+  except OSError:summary["errors"].append(name)
+  summary["checked_owned_files"]+=1
+ runtime=platform["graphics_runtime"]
+ graphics=json.loads((Path(runtime["prefix"])/"manifest.json").read_text())
+ for name,value in graphics["files_sha256"].items():
+  path=Path(runtime["prefix"])/name
+  try:
+   if not path.is_file() or path.is_symlink() or sha(path)!=value:summary["errors"].append(str(path))
+  except OSError:summary["errors"].append(str(path))
+  summary["checked_owned_files"]+=1
+print(json.dumps(summary,indent=2))
+raise SystemExit(1 if summary["errors"] else 0)

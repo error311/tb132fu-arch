@@ -1,0 +1,4 @@
+# Finger and pen belong to one integrated sensor, enabling palm arbitration.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="goodix_ts", ENV{LIBINPUT_DEVICE_GROUP}="tb132fu-goodix-integrated"
+# Use the same fitted portrait-sensor -> landscape-output transform as touch.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="goodix_ts,pen", ENV{LIBINPUT_DEVICE_GROUP}="tb132fu-goodix-integrated", ENV{LIBINPUT_CALIBRATION_MATRIX}="0 1 0 -1 0 1"

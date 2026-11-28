@@ -1,0 +1,15 @@
+[Unit]
+Description=Initialize this Arch installation's package trust
+After=local-fs.target
+Before=display-manager.service
+ConditionPathExists=!/var/lib/tb132fu/pacman-keyring-ready
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/tb132fu/firstboot-keyring
+RemainAfterExit=yes
+UMask=0077
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

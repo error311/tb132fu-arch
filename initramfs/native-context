@@ -1,0 +1,61 @@
+# Sourced by the checked PID-1 arch-root transaction, never a daemon or reset path.
+tb132fu_read_kernel_identity() {
+    [ "$$" = 1 ] && [ "$(id -u)" = 0 ] || return 1
+    manifest=/usr/lib/tb132fu/common-kernel.manifest
+    [ -f "$manifest" ] && [ ! -L "$manifest" ] &&
+        [ "$(stat -c '%u' "$manifest")" = 0 ] &&
+        [ "$(stat -c '%a' "$manifest")" = 444 ] &&
+        [ "$(stat -c '%h' "$manifest")" = 1 ] || return 1
+    {
+        IFS= read -r magic && IFS= read -r image_line && IFS= read -r btf_line &&
+            ! IFS= read -r extra && [ -z "$extra" ]
+    } < "$manifest" || return 1
+    [ "$magic" = TB132FU_NATIVE_KERNEL_V1 ] || return 1
+    case "$image_line" in image=*) image=${image_line#image=} ;; *) return 1 ;; esac
+    case "$btf_line" in btf=*) btf=${btf_line#btf=} ;; *) return 1 ;; esac
+    printf '%s\n' "$image" | grep -Eq '^[0-9a-f]{64}$' || return 1
+    printf '%s\n' "$btf" | grep -Eq '^[0-9a-f]{64}$' || return 1
+    actual_btf=$(sha256sum /sys/kernel/btf/vmlinux) || return 1
+    [ "${actual_btf%% *}" = "$btf" ] || {
+        echo 'Native context kernel identity mismatch' >&2; return 1;
+    }
+}
+
+tb132fu_publish_native_context() {
+    [ "$#" = 5 ] && [ "$$" = 1 ] && [ "$(id -u)" = 0 ] || {
+        echo 'Native context requires the owned PID-1 transaction' >&2; return 1;
+    }
+    root_uuid=$1
+    media_uuid=$2
+    generation=$3
+    nonce=$4
+    selection_source=$5
+    directory=/run/tb132fu
+    target=$directory/boot-context.json
+    temporary=$directory/.boot-context.new
+    [ -d "$directory" ] && [ ! -L "$directory" ] || return 1
+    [ "$(stat -c '%u' "$directory")" = 0 ] &&
+        [ "$(stat -c '%a' "$directory")" = 755 ] || return 1
+    tb132fu_read_kernel_identity || return 1
+    boot_id=$(cat /proc/sys/kernel/random/boot_id) || return 1
+    for value in "$boot_id" "$root_uuid"; do
+        printf '%s\n' "$value" | grep -Eq '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' || return 1
+    done
+    printf '%s\n' "$media_uuid" | grep -Eq '^[A-F0-9]{4}-[A-F0-9]{4}$' || return 1
+    printf '%s\n' "$generation" | grep -Eq '^[a-z0-9][a-z0-9_-]{0,31}$' || return 1
+    printf '%s\n' "$nonce" | grep -Eq '^[0-9a-f]{32}$' || return 1
+    case "$selection_source" in explicit|oneshot) ;; *) return 1 ;; esac
+    # Do not overwrite a prior or uncertain publication, including a broken link.
+    [ ! -e "$target" ] && [ ! -L "$target" ] &&
+        [ ! -e "$temporary" ] && [ ! -L "$temporary" ] || return 1
+    (
+        umask 077
+        set -C
+        printf '{"version":1,"os":"arch","boot_id":"%s","owner_pid":1,"kernel_image_sha256":"%s","kernel_BTF_sha256":"%s","root_uuid":"%s","media_uuid":"%s","generation":"%s","nonce":"%s","source":"%s"}\n' \
+            "$boot_id" "$image" "$btf" "$root_uuid" "$media_uuid" \
+            "$generation" "$nonce" "$selection_source" > "$temporary"
+    ) || return 1
+    chmod 444 "$temporary" || return 1
+    mv "$temporary" "$target" || return 1
+    [ "$(stat -c '%h' "$target")" = 1 ] || return 1
+}

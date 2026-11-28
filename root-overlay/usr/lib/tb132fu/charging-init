@@ -1,0 +1,143 @@
+#!/usr/bin/python3
+"""Initialize the fitted SC8551A once; the existing kernel owns charging policy."""
+import fcntl
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+BASE = Path('/sys/devices/platform/charger')
+PUMP = Path('/sys/bus/i2c/devices/8-0066')
+FITTED = '/i2c8@11D04000/sc8551-charger@66'
+
+
+def fields(raw):
+    result = {}
+    for item in raw.split():
+        key, value = item.split('=', 1)
+        if key in result:
+            raise ValueError('duplicate status field: ' + key)
+        # These are named textual diagnostics in the fitted kernel interface.
+        # Keep all control/ownership/error fields numeric and fail on bad data.
+        result[key] = value if key in ('path', 'adc_setup_phase') else int(value, 0)
+    return result
+
+
+class Sysfs:
+    def read(self, name):
+        return fields((PUMP / 'fingerprint' if name == 'pump' else BASE / name).read_text())
+
+    def write(self, name, payload):
+        path = PUMP / 'authenticate_id' if name == 'auth' else BASE / 'primary_charge'
+        data = payload.encode()
+        fd = os.open(path, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        try:
+            if os.write(fd, data) != len(data):
+                raise OSError('incomplete charging command')
+        finally:
+            os.close(fd)
+
+    def note(self, **details):
+        # Optional output must never prevent the operation or its restoration.
+        try:
+            print(json.dumps(details), flush=True)
+        except OSError:
+            pass
+
+
+def require(row, expected):
+    return all(key in row and row[key] == value for key, value in expected.items())
+
+
+def retired(io):
+    charge, auto, pps = (io.read(x) for x in ('primary_charge', 'primary_auto', 'primary_pps'))
+    return (require(charge, dict(version=1, cap_soc=80, requested=0, owned=0,
+                active=0, charge_en=0, error=0, off_error=0, read_error=0,
+                watchdog_off=0, watchdog_inverse=0))
+            and require(auto, dict(version=1, enabled=0, pending=0, owner=0, pm_preparing=0))
+            and require(pps, dict(version=1, owned=0, enabled=0, switching=0,
+                negotiated=0, voltage_mV=5000, auth_reserved=0, qualifying=0, error=0)))
+
+
+def initialize(io):
+    pump = io.read('pump')
+    if not require(pump, dict(path=FITTED, raw_id=0x51)) or pump['initial_control'] & 0x60:
+        raise RuntimeError('unexpected fitted charge pump; no controls changed')
+    if pump['authenticated'] == 1:
+        return 'already-initialized'
+    auto = io.read('primary_auto')
+    if not require(auto, dict(version=1, enabled=1, persistent=1, manual_boot=0,
+                             pm_preparing=0, present_known=1, present=1)):
+        return 'deferred-to-powered-ordinary-auto'
+    pps = io.read('primary_pps')
+    if not require(pps, dict(version=1, negotiated=0, voltage_mV=5000,
+            owned=0, enabled=0, switching=0, error=0, auth_reserved=0, qualifying=0)):
+        return 'deferred-busy'
+    first_error = None
+    stopped = False
+    try:
+        stopped = True
+        io.write('primary_charge', '0\n')
+        if not retired(io):
+            raise RuntimeError('STOP did not establish checked charging retirement')
+        io.note(phase='retired')
+        io.write('auth', '0x51\n')
+        if not require(io.read('pump'), dict(path=FITTED, raw_id=0x51, authenticated=1)):
+            raise RuntimeError('charge-pump initialization did not authenticate')
+    except Exception as error:
+        first_error = error
+        io.note(phase='first-error', error=repr(error))
+    finally:
+        # A failed/partial initialization remains quarantined if the kernel
+        # reports uncertain ownership or a failed inverse. Never clear faults.
+        if stopped:
+            try:
+                if not retired(io):
+                    raise RuntimeError('unsafe charging retirement; AUTO left off')
+                io.write('primary_charge', 'auto\n')
+                if not require(io.read('primary_auto'), dict(version=1, enabled=1, persistent=1)):
+                    raise RuntimeError('ordinary AUTO restoration not observed')
+                io.note(phase='ordinary-auto-restored')
+            except Exception as error:
+                io.note(phase='restoration-error', error=repr(error))
+                if first_error is None:
+                    first_error = error
+    if first_error is not None:
+        raise first_error
+    return 'initialized-auto-restored'
+
+
+def main():
+    if os.geteuid() != 0 or len(sys.argv) != 1:
+        raise SystemExit('Run charging-init as root without arguments')
+    from boot_context import is_native_arch
+    compatible = Path('/sys/firmware/devicetree/base/compatible').read_bytes().split(b'\0')
+    if (not is_native_arch() or b'lenovo,tb132fu' not in compatible
+            or b'mediatek,MT6893' not in compatible):
+        raise SystemExit('Native TB132FU Arch boot required')
+    with open('/run/lock/tb132fu-charging-init.lock', 'a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        deadline = time.monotonic() + 15
+        while not (BASE / 'primary_auto').exists() or not (PUMP / 'fingerprint').exists():
+            if time.monotonic() >= deadline:
+                raise RuntimeError('charging providers not ready')
+            time.sleep(.1)
+        io = Sysfs()
+        # Power-supply change can precede the policy worker's presence update.
+        # Wait for that actual state only while the physical USB source is on.
+        while True:
+            auto = io.read('primary_auto')
+            ordinary = require(auto, dict(enabled=1, persistent=1, manual_boot=0))
+            present = require(auto, dict(present_known=1, present=1))
+            online = (Path('/sys/class/power_supply/usb/online').read_text().strip() == '1')
+            if not ordinary or present or not online:
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError('physical USB present but policy presence not ready')
+            time.sleep(.1)
+        io.note(result=initialize(io))
+
+
+if __name__ == '__main__':
+    main()

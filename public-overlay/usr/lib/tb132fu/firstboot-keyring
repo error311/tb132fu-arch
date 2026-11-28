@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+# The distributed root contains public distro keys, not a build machine's secret
+# pacman master key. Generate independent local trust on the installed tablet.
+/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+/usr/bin/pacman-key --init
+/usr/bin/pacman-key --populate archlinuxarm
+install -d -m700 /var/lib/tb132fu
+temporary=/var/lib/tb132fu/pacman-keyring-ready.new
+: > "$temporary"
+chmod 600 "$temporary"
+mv "$temporary" /var/lib/tb132fu/pacman-keyring-ready

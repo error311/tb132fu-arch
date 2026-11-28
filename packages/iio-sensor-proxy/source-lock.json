@@ -1,0 +1,11 @@
+{
+  "upstream_git_commit": "0085ddf8ecb173a1c5fcf2344aa40e561125354f",
+  "upstream_archive_sha256": "19a4ae99b1b8af603fc789841025f9747bf445418d69ec7389e75adb6c8186bf",
+  "local_source_commit": "5778fd539f477c144aee46422dd18e18ab32777a",
+  "patch_sha256": "f8440c7799b1b3bb5dbf0c4a533769fe75a2913c591b7b76427a145b7fcf5a08",
+  "fitted_types": {
+    "accelerometer": 1,
+    "light": 5
+  },
+  "physical_pose_and_light_response_pending": true
+}

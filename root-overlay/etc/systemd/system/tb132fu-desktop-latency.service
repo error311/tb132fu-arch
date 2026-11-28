@@ -1,0 +1,18 @@
+[Unit]
+Description=TB132FU compositor runnable-task latency policy
+After=systemd-user-sessions.service
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+Type=simple
+RuntimeDirectory=tb132fu-desktop-latency
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+ExecStart=/usr/lib/tb132fu/desktop-latency watch
+ExecStopPost=/usr/lib/tb132fu/desktop-latency restore
+TimeoutStopSec=infinity
+Restart=no
+
+[Install]
+WantedBy=multi-user.target

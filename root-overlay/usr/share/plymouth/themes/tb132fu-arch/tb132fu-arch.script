@@ -1,0 +1,57 @@
+# Solid OLED background; the bootloader's earlier screens remain Lenovo's.
+Window.SetBackgroundTopColor(0.025, 0.035, 0.05);
+Window.SetBackgroundBottomColor(0.025, 0.035, 0.05);
+
+logo_source = Image("arch-logo.png");
+logo_width = Math.Min(500, Window.GetWidth() * 0.55);
+logo_image = logo_source.Scale(logo_width, logo_source.GetHeight() * logo_width / logo_source.GetWidth());
+logo = Sprite(logo_image);
+logo.SetPosition(Window.GetX() + (Window.GetWidth() - logo_image.GetWidth()) / 2,
+                 Window.GetY() + Window.GetHeight() * 0.39 - logo_image.GetHeight() / 2, 1);
+
+mode = Plymouth.GetMode();
+text = "Starting Arch Linux ARM";
+if (mode == "reboot") text = "Restarting into Pure Pixel";
+if (mode == "shutdown") text = "Shutting down";
+
+label = Sprite();
+fun set_label(message) {
+    image = Image.Text(message, 0.86, 0.9, 0.95, 1, "Sans 16");
+    label.SetImage(image);
+    label.SetPosition(Window.GetX() + (Window.GetWidth() - image.GetWidth()) / 2,
+                      Window.GetY() + Window.GetHeight() * 0.61, 2);
+}
+set_label(text);
+
+hint_image = Image.Text("Esc for details", 0.4, 0.47, 0.55, 1, "Sans 11");
+hint = Sprite(hint_image);
+hint.SetPosition(Window.GetX() + (Window.GetWidth() - hint_image.GetWidth()) / 2,
+                 Window.GetY() + Window.GetHeight() * 0.88, 2);
+
+dot_image = Image.Text("•", 0.09, 0.58, 0.82, 1, "Sans 17");
+for (i = 0; i < 3; i++) {
+    dots[i] = Sprite(dot_image);
+    dots[i].SetPosition(Window.GetX() + Window.GetWidth() / 2 + (i - 1) * 18 - dot_image.GetWidth() / 2,
+                        Window.GetY() + Window.GetHeight() * 0.7, 2);
+}
+animation.phase = 0;
+fun refresh() {
+    animation.phase += 0.07;
+    for (i = 0; i < 3; i++)
+        dots[i].SetOpacity(0.35 + 0.65 * (Math.Sin(animation.phase - i * 0.8) + 1) / 2);
+}
+Plymouth.SetRefreshFunction(refresh);
+
+# Keep prompts usable if a future root configuration asks a question.
+fun prompt(question, entry) { set_label(question + " " + entry); }
+fun password(question, count) {
+    masked = "";
+    for (i = 0; i < count; i++) masked += "*";
+    set_label(question + " " + masked);
+}
+fun normal() { set_label(text); }
+fun message(value) { set_label(value); }
+Plymouth.SetDisplayQuestionFunction(prompt);
+Plymouth.SetDisplayPasswordFunction(password);
+Plymouth.SetDisplayNormalFunction(normal);
+Plymouth.SetDisplayMessageFunction(message);

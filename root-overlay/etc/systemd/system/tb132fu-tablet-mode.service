@@ -1,0 +1,17 @@
+[Unit]
+Description=TB132FU detachable keyboard tablet-mode switch
+After=systemd-udev-trigger.service
+Before=display-manager.service
+ConditionPathExists=/dev/uinput
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+Type=simple
+ExecStart=/usr/lib/tb132fu/tablet-mode
+RuntimeDirectory=tb132fu-tablet-mode
+RuntimeDirectoryMode=0755
+Restart=no
+UMask=0022
+
+[Install]
+WantedBy=multi-user.target

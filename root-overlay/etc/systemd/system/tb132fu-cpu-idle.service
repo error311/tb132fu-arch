@@ -1,0 +1,20 @@
+[Unit]
+Description=TB132FU ordinary CPU idle policy
+After=systemd-udev-trigger.service tb132fu-charging-init.service
+After=tb132fu-normal-power.service
+Requires=tb132fu-normal-power.service
+ConditionPathExists=/sys/module/cpuidle_psci/parameters/fitted_cpu_idle_background
+
+[Service]
+ExecCondition=/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+Type=oneshot
+RemainAfterExit=yes
+RuntimeDirectory=tb132fu-cpu-idle
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+ExecStart=/usr/lib/tb132fu/cpu-idle-init start
+ExecStop=/usr/lib/tb132fu/cpu-idle-init stop
+TimeoutStartSec=20
+TimeoutStopSec=infinity
+Restart=no

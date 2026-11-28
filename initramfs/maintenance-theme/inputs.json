@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "package": "plymouth-26.134.222-3-aarch64",
+  "package_sha256": "e0cca2deddd0af9557fa4686b1fc94180cfa34d14aed6b1c0d594b992f4666cf",
+  "files_sha256": {
+    "usr/bin/plymouth": "44b70719b6bfe93c5879dabf75c4a5f1399688ecc4b968d33cefabe5b029727f",
+    "usr/bin/plymouthd": "98138e2688024471852b92e816b71cfbbe210da52e8fd8ffa0882e62d11bc085",
+    "usr/lib/plymouth/script.so": "6e5f44c45cd9f65ea8520fddf23d7318aff601752bd0581fdc5543d15e8260e4",
+    "usr/lib/plymouth/label-freetype.so": "acde73d0a9444f8c1a1c430e92efb00f93bb989112b8c2e2e36f63c6d610de8e",
+    "usr/lib/plymouth/renderers/drm.so": "2bf79ee60d9f6f11fb006f4a440b0c89a064dd41dde5220e6580a622b356100c",
+    "usr/share/fonts/Adwaita/AdwaitaSans-Regular.ttf": "8381c33b9a44f066f2b99dba3d416a2342891e28c956a35dfd8d16ee2987e6d4"
+  }
+}
