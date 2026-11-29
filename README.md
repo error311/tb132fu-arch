@@ -40,3 +40,9 @@ three matching TB132FU source patches. Apply the component patch from the root
 of its verified upstream source tree. The Mesa source base and patch are
 recorded by `native-graphics-runtime-lock.json` and `recipes/patches/`.
 Component changes retain the applicable upstream license notices.
+
+## License
+
+Project-owned Arch integration code is available under
+[GPL-3.0-or-later](LICENSE). See [license scope](LICENSING.md) for shared
+Android sources and upstream components.
