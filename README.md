@@ -1,6 +1,12 @@
-# Native Arch Linux support for Lenovo TB132FU
+# Arch Linux preview for Lenovo TB132FU
 
-Native Arch Linux userspace integration for the Pure Pixel 17 R7 shared kernel.
+This **experimental preview** focuses on native boot, Android/Arch dual boot,
+and basic hardware support. The Boot Arch app starts Arch from a microSD card
+using the shared Pure Pixel 17 R7 kernel. A normal restart from Arch returns
+to Pure Pixel.
+
+## Source layout
+
 The Android app and Binder service are maintained in the
 [Android device tree](https://github.com/error311/android_device_lenovo_tb132fu).
 The code here covers early userspace boot selection, support verification,
