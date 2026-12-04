@@ -2,18 +2,18 @@
 
 This **experimental preview** focuses on native boot, Android/Arch dual boot,
 and basic hardware support. The Boot Arch app starts Arch from a microSD card
-using the shared Pure Pixel 17.2 R8/K2 kernel. A normal restart from Arch returns
+using the shared Pure Pixel 17.2 R9/K3 kernel. A normal restart from Arch returns
 to Pure Pixel.
 
 ## Preview images and support updates
 
 Install the matching image from the [SourceForge Arch preview](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/preview/).
-After upgrading Pure Pixel from R7 to R8, open Boot Arch and choose
+After upgrading Pure Pixel to R9, open Boot Arch and choose
 **Update Arch support** for an existing managed installation. On return to
 Android, reopen Boot Arch and select **Continue support update** to finish.
 This path preserves the Arch account, installed apps, and home files.
 
-The R8 kernel source is available in the [K2 kernel repository](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r8-k2).
+The R9 kernel source is available in the [K2 kernel repository](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r9-k3).
 
 ## Source layout
 
@@ -36,8 +36,8 @@ Use a Python version with Zstandard support in `tarfile`. Run the build from thi
 work=$(mktemp -d)
 python3 tools/build-clean-platform-package.py \
   --work-root "$work" \
-  --output "$work/purepixel-tb132fu-platform-0.1-28-aarch64.pkg.tar.zst" \
-  --record "$work/platform-package" --package-release 28
+  --output "$work/purepixel-tb132fu-platform-0.1-30-aarch64.pkg.tar.zst" \
+  --record "$work/platform-package" --package-release 30
 ```
 
 The full preview image and support archive require the matching kernel module
