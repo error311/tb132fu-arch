@@ -5,6 +5,10 @@ and basic hardware support. The Boot Arch app starts Arch from a microSD card
 using the shared Pure Pixel 17.2 R9/K3 kernel. A normal restart from Arch returns
 to Pure Pixel.
 
+The preview runs from microSD. App launches and updates depend on card speed.
+Feedback on installation, boot and return to Android is welcome. Arch feature
+requests are closed for this preview.
+
 ## Preview images and support updates
 
 Install the matching image from the [SourceForge Arch preview](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/preview/).
@@ -13,12 +17,12 @@ After upgrading Pure Pixel to R9, open Boot Arch and choose
 Android, reopen Boot Arch and select **Continue support update** to finish.
 This path preserves the Arch account, installed apps, and home files.
 
-The R9 kernel source is available in the [K2 kernel repository](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r9-k3).
+See the [Linux 6.12.119 K3 source](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r9-k3) for the shared kernel.
 
 ## Source layout
 
 The Android app and Binder service are maintained in the
-[Android device tree](https://github.com/error311/android_device_lenovo_tb132fu).
+[R9 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r9-k3).
 The code here covers early userspace boot selection, support verification,
 first-user desktop integration, and platform package inputs.
 
