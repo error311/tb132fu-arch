@@ -2,7 +2,7 @@
 
 This **experimental preview** focuses on native boot, Android/Arch dual boot,
 and basic hardware support. The Boot Arch app starts Arch from a microSD card
-using the shared Pure Pixel 17.2 R9/K3 kernel. A normal restart from Arch returns
+using the shared Pure Pixel 17.2 R10/K3 kernel. A normal restart from Arch returns
 to Pure Pixel.
 
 The preview runs from microSD. App launches and updates depend on card speed.
@@ -12,17 +12,18 @@ requests are closed for this preview.
 ## Preview images and support updates
 
 Install the matching image from the [SourceForge Arch preview](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/preview/).
-After upgrading Pure Pixel to R9, open Boot Arch and choose
+After upgrading Pure Pixel to R10, open Boot Arch and choose
 **Update Arch support** for an existing managed installation. On return to
 Android, reopen Boot Arch and select **Continue support update** to finish.
 This path preserves the Arch account, installed apps, and home files.
+The K4 support update skips one full SD image read by verifying the clone in native maintenance.
 
-See the [Linux 6.12.119 K3 source](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r9-k3) for the shared kernel.
+See the [Linux 6.12.119 K4 source](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r10-k4) for the shared kernel.
 
 ## Source layout
 
 The Android app and Binder service are maintained in the
-[R9 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r9-k3).
+[R10 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r10-k4).
 The code here covers early userspace boot selection, support verification,
 first-user desktop integration, and platform package inputs.
 
@@ -40,8 +41,8 @@ Use a Python version with Zstandard support in `tarfile`. Run the build from thi
 work=$(mktemp -d)
 python3 tools/build-clean-platform-package.py \
   --work-root "$work" \
-  --output "$work/purepixel-tb132fu-platform-0.1-30-aarch64.pkg.tar.zst" \
-  --record "$work/platform-package" --package-release 30
+  --output "$work/purepixel-tb132fu-platform-0.1-31-aarch64.pkg.tar.zst" \
+  --record "$work/platform-package" --package-release 31
 ```
 
 The full preview image and support archive require the matching kernel module

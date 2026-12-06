@@ -219,6 +219,8 @@ try:
  for package in manifest["packages"]:
   file=canonical(packages/package["filename"]);require(file.stat().st_size==package["bytes"] and digest(file)==package["sha256"],"Package download verification failed")
  phase="verify-personalized-clone"
+ # For support request schema 2 this is the first full readback of the fsynced clone.
+ # Keep it before the writable remount, request consumption, loop attachment and fsck.
  require(digest(stage,"Checking your Arch copy")==request["original_sha256"],"Personalized clone changed before maintenance")
  require(command(["/usr/bin/blkid","-p","-s","UUID","-o","value",str(stage)]).stdout.decode().strip()==layout["root_uuid"],"Wrong clone filesystem UUID")
  require(not associated(),"Clone already has an owner")
