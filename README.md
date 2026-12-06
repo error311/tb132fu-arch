@@ -2,7 +2,7 @@
 
 This **experimental preview** focuses on native boot, Android/Arch dual boot,
 and basic hardware support. The Boot Arch app starts Arch from a microSD card
-using the shared Pure Pixel 17.2 R10/K3 kernel. A normal restart from Arch returns
+using the shared Pure Pixel 17.2 R10/K4 kernel. A normal restart from Arch returns
 to Pure Pixel.
 
 The preview runs from microSD. App launches and updates depend on card speed.
