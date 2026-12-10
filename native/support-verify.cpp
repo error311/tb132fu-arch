@@ -97,7 +97,7 @@ int main(int argc, char** argv) {
     // manifest, signature, current Image, current ELF, current BTF, root UUID
     if (argc != 7) return 2;
     std::string document, signature;
-    if (!readBounded(argv[1], 1024 * 1024, &document)) {
+    if (!readBounded(argv[1], archboot::kMaxSupportDocumentBytes, &document)) {
         std::fprintf(stderr, "support-verify phase=read-document errno=%d\n", errno);
         return 1;
     }

@@ -2,7 +2,7 @@
 
 This **experimental preview** focuses on native boot, Android/Arch dual boot,
 and basic hardware support. The Boot Arch app starts Arch from a microSD card
-using the shared Pure Pixel 17.2 R11/K5 kernel. A normal restart from Arch returns
+using the shared Pure Pixel 17.2 R12/K6 kernel. A normal restart from Arch returns
 to Pure Pixel.
 
 The preview runs from microSD. App launches and updates depend on card speed.
@@ -12,18 +12,18 @@ requests are closed for this preview.
 ## Preview images and support updates
 
 Install the matching image from the [SourceForge Arch preview](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/preview/).
-After upgrading Pure Pixel to R11, open Boot Arch and choose
+After upgrading Pure Pixel to R12, open Boot Arch and choose
 **Update Arch support** for an existing managed installation. On return to
 Android, reopen Boot Arch and select **Continue support update** to finish.
 This path preserves the Arch account, installed apps, and home files.
-K5 retains the faster preserving update path and adds the shared kernel’s USB-C charging changes.
+K6 retains the faster preserving update path and adds matching support for managed K5 installations.
 
-See the [Linux 6.12.119 K5 source](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r11-k5) for the shared kernel.
+See the [Linux 6.12.119 K6 source](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r12-k6) for the shared kernel.
 
 ## Source layout
 
 The Android app and Binder service are maintained in the
-[R11 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r11-k5).
+[R12 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r12-k6).
 The code here covers early userspace boot selection, support verification,
 first-user desktop integration, and platform package inputs.
 
