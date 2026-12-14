@@ -24,6 +24,7 @@
     "pipewire-pulse",
     "plymouth",
     "polkit",
+    "rtkit",
     "sudo",
     "util-linux",
     "wireplumber",

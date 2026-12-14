@@ -1,8 +1,8 @@
 {
   "uuid": "fluid-refresh@tb132fu.purepixel",
   "name": "TB132FU Fluid Refresh",
-  "description": "Use 120 Hz for input and moving content, and 60 Hz on an idle desktop.",
+  "description": "Use 120 Hz for sustained motion and 60 Hz on an idle desktop. Keep the current refresh rate during Overview and window transitions.",
   "shell-version": ["51"],
   "settings-schema": "org.purepixel.tb132fu.tablet",
-  "version": 1
+  "version": 2
 }

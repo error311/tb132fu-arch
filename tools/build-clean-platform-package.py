@@ -11,10 +11,10 @@ import tarfile
 import time
 
 p = argparse.ArgumentParser()
+p.add_argument('--work-root', type=Path, required=True)
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
 p.add_argument('--package-release', type=int, default=1)
-p.add_argument('--work-root', type=Path, required=True)
 a = p.parse_args()
 source = Path(__file__).resolve().parents[1]
 assert not a.output.exists() and not a.record.exists()
@@ -142,6 +142,7 @@ info = (f'pkgname = purepixel-tb132fu-platform\npkgver = 0.1-{a.package_release}
         'license = custom:PurePixel-native-integration\n'
         'depend = python\ndepend = python-libevdev\ndepend = python-pyudev\n'
         'depend = gjs\ndepend = gdm\ndepend = sudo\n'
+        'optdepend = rtkit: GNOME display thread scheduling and PipeWire priority requests\n'
         f'{desktop_dependencies}'
         'depend = networkmanager\ndepend = bluez\ndepend = wireplumber\ndepend = zram-generator\n'
         'depend = plymouth\n'

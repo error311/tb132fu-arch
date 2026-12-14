@@ -94,36 +94,35 @@ class RefreshController {
                 Clutter.EventType.TOUCH_BEGIN, Clutter.EventType.TOUCH_UPDATE,
                 Clutter.EventType.TOUCHPAD_SWIPE, Clutter.EventType.TOUCHPAD_PINCH,
                 Clutter.EventType.TOUCHPAD_HOLD].includes(event.type())) {
-                if (this._actual === LOW)
-                    console.log(`TB132FU refresh boost from input type=${event.type()} flags=${flags}`);
                 this._policy.input(now());
-                this._boost();
+                // Input keeps an active display fast. At idle, the resulting
+                // frames tell us whether there is sustained content to boost.
+                if (this._actual === HIGH && !this._shellBusy())
+                    this._boost();
             }
             return Clutter.EVENT_PROPAGATE;
         });
-        const gestureActivity = () => {
-            if (this._canRun()) {
-                this._policy.input(now());
-                this._boost();
-            }
-        };
-        // Shell can consume gestures before the stage listener sees them.
-        // GNOME 51 trackers notify before their next paint.
+        // GNOME 51 hides Overview on monitors-changed, even for a refresh-only
+        // commit. Keep both edges of that commit outside the whole interaction.
+        const gestureActivity = () => this._shellMotion();
         for (const tracker of [Main.overview._swipeTracker,
             Main.wm._workspaceAnimation?._swipeTracker]) {
             if (tracker) {
                 this._connect(tracker, 'begin', gestureActivity);
                 this._connect(tracker, 'update', gestureActivity);
+                this._connect(tracker, 'end', gestureActivity);
             }
         }
         this._connect(Main.overview, 'showing', gestureActivity);
         this._connect(Main.overview, 'hiding', gestureActivity);
+        this._connect(Main.overview, 'hidden', gestureActivity);
         this._connect(global.stage, 'after-paint', () => {
-            if (this._canRun() && this._policy.paint(now(), this._actual === HIGH)) {
-                if (this._actual === LOW)
-                    console.log('TB132FU refresh boost from moving content');
+            if (!this._canRun())
+                return;
+            if (this._shellBusy())
+                this._shellMotion();
+            else if (this._policy.paint(now(), this._actual === HIGH))
                 this._boost();
-            }
         });
         this._proxy = new DisplayConfig(Gio.DBus.session, 'org.gnome.Mutter.DisplayConfig',
             '/org/gnome/Mutter/DisplayConfig', (_proxy, error) => {
@@ -170,6 +169,25 @@ class RefreshController {
             !this._failed && this._proxy.PowerSaveMode === 0 && !this._proxy.HasExternalMonitor;
     }
 
+    _shellBusy() {
+        const wm = Main.wm;
+        return Main.overview.visible || Main.overview.animationInProgress ||
+            Boolean(wm._workspaceAnimation?._switchData ||
+                wm._mapping?.size || wm._destroying?.size || wm._resizing?.size ||
+                wm._minimizing?.size || wm._unminimizing?.size);
+    }
+
+    _shellMotion() {
+        if (!this._canRun())
+            return;
+        this._policy.shellMotion(now());
+        // Do not poll a stationary Overview. The hidden signal restarts idle.
+        if (Main.overview.visible)
+            this._clearTimer();
+        else if (this._actual === HIGH || this._busy)
+            this._armIdle();
+    }
+
     _clearTimer() {
         if (this._timer)
             GLib.source_remove(this._timer);
@@ -183,7 +201,9 @@ class RefreshController {
             Math.max(50, Math.ceil(this._policy.idleDelay(now()))), () => {
                 this._timer = 0;
                 if (this._canRun()) {
-                    if (this._policy.idleDelay(now()) > 0)
+                    if (this._shellBusy())
+                        this._shellMotion();
+                    else if (this._policy.idleDelay(now()) > 0)
                         this._armIdle();
                     else
                         this._request(LOW);
@@ -278,6 +298,12 @@ class RefreshController {
                 const target = this._alive ? this._desired : this._saved;
                 if (target === state.current)
                     break;
+                // An animation can start while GetCurrentState is in flight.
+                // A disabled controller still owns restoration of the saved rate.
+                if (this._canRun() && this._shellBusy()) {
+                    this._shellMotion();
+                    break;
+                }
                 // Preserve compositor-owned geometry, scale, rotation and color.
                 const l = state.logical[0];
                 const options = {};

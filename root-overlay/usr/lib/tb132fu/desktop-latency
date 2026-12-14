@@ -19,7 +19,9 @@ import time
 
 BASE = Path('/run/tb132fu-desktop-latency')
 STATE = BASE / 'state.json'
-MINIMUM = 512
+# Keep the compositor and Zink submission worker within the capacity of
+# CPUs 4-6 as well as CPU 7. The hint applies only while they are runnable.
+MINIMUM = 704
 
 
 class Attr(ctypes.Structure):
@@ -105,6 +107,11 @@ def restore(io, state):
         state['stage'] = 'retired'
         io.publish(state)
         return
+    # ExecStopPost may load a newer helper than the one which acquired
+    # this lease. Only undo the value actually published by that owner.
+    owned_minimum = state['minimum']
+    if owned_minimum not in (512, MINIMUM):
+        raise ValueError('Unknown utilization hint in prior lease')
     pid = lease['process']['pid']
     try:
         current = io.process(pid)
@@ -127,7 +134,7 @@ def restore(io, state):
                 if tid in lease['applied']:
                     if task['start'] != saved['start']:
                         continue
-                    if attrs['util_min'] != MINIMUM:
+                    if attrs['util_min'] != owned_minimum:
                         state.setdefault('foreign_updates', []).append(tid)
                         continue
                     io.minimum(tid, saved['attrs']['util_min'])
@@ -135,7 +142,7 @@ def restore(io, state):
                     if after['util_min'] != saved['attrs']['util_min'] or after['util_max'] != attrs['util_max']:
                         raise RuntimeError('Utilization-hint restoration readback failed')
                 elif (saved is None and pid in lease['applied'] and
-                      task['start'] >= lease['started_ticks'] and attrs['util_min'] == MINIMUM):
+                      task['start'] >= lease['started_ticks'] and attrs['util_min'] == owned_minimum):
                     # New threads inherited our process-owned hint.
                     original = lease['tasks'][str(pid)]['attrs']['util_min']
                     io.minimum(tid, original)
@@ -166,7 +173,7 @@ def acquire(io, state, process):
             selected.append(tid)
     if io.process(pid) != process:
         raise ProcessLookupError(errno.ESRCH, 'Compositor changed before hint admission')
-    state.update(stage='applying', lease={'process': process, 'tasks': tasks, 'applied': [],
+    state.update(stage='applying', minimum=MINIMUM, lease={'process': process, 'tasks': tasks, 'applied': [],
                  'started_ticks': int(time.clock_gettime(time.CLOCK_BOOTTIME) * os.sysconf('SC_CLK_TCK'))})
     io.publish(state)
     try:

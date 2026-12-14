@@ -7,6 +7,7 @@ release uncertain backing, retry power cycles or reset the tablet.
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -17,6 +18,60 @@ STATE = Path('/run/tb132fu/wifi-state.json')
 CALIBRATION = Path('/var/lib/tb132fu/board-calibration/WIFI')
 MODULES = ('conninfra', 'connfem', 'bluetooth', 'btif_drv', 'bt_drv_6893',
            'wmt_chrdev_wifi', 'wlan_drv_gen4m')
+LOG_LEVELS = Path('/proc/net/wlan/dbgLevel')
+# gen4m groups with per-second statistics on the fitted MT6893. This affects
+# only the in-memory host driver log masks, not radio or firmware settings.
+STATS_GROUPS = {'HAL': 1, 'TX': 4, 'RX': 5, 'SW4': 11, 'CNM': 16}
+DEFAULT_LEVEL = 0x2f
+STATS_LEVEL = DEFAULT_LEVEL & ~0x20  # Drop INFO only. Keep EVENT/STATE/WARN/ERROR.
+
+
+def read_log_levels():
+    # The driver's proc reader emits one complete record in the first read.
+    with LOG_LEVELS.open('rb', buffering=0) as stream:
+        record = stream.read(4096).decode('ascii')
+    entries = re.findall(r'DBG_([A-Z0-9]+)_IDX\s*\(0x([\da-fA-F]{2})\):\s*0x([\da-fA-F]{2})', record)
+    if len(entries) != 32 or len({name for name, _, _ in entries}) != 32 or any(
+            int(index, 16) != i for i, (_, index, _) in enumerate(entries)):
+        raise ValueError('Unexpected gen4m log level table')
+    return {name: (int(index, 16), int(mask, 16)) for name, index, mask in entries}
+
+
+def set_stats_level(groups, level):
+    payload = ','.join(f'0x{index:02x}:0x{level:02x}' for index in groups).encode('ascii')
+    fd = os.open(LOG_LEVELS, os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if os.write(fd, payload) != len(payload):
+            raise OSError('Incomplete gen4m log level write')
+    finally:
+        os.close(fd)
+
+
+def reduce_stats_logging():
+    if os.getenv('TB132FU_WIFI_VERBOSE') == '1':
+        return 'requested-verbose'
+    before = read_log_levels()
+    after = before.copy()
+    for name, index in STATS_GROUPS.items():
+        if before.get(name) != (index, DEFAULT_LEVEL):
+            return 'unchanged'
+        after[name] = (index, STATS_LEVEL)
+    try:
+        set_stats_level(STATS_GROUPS.values(), STATS_LEVEL)
+        if read_log_levels() != after:
+            raise OSError('gen4m log level readback mismatch')
+    except (OSError, ValueError):
+        # A proc write can accept only a prefix. Undo our groups only, and
+        # leave a concurrent diagnostic selection alone.
+        current = read_log_levels()
+        changed = [i for k, i in STATS_GROUPS.items() if current.get(k) == after[k]]
+        if changed:
+            set_stats_level(changed, DEFAULT_LEVEL)
+            restored = read_log_levels()
+            if any(restored.get(k) != before[k] for k, i in STATS_GROUPS.items() if i in changed):
+                raise OSError('gen4m log level restoration failed')
+        raise
+    return 'reduced-statistics'
 
 
 def save(phase, **details):
@@ -67,7 +122,13 @@ def main():
             write_control(b'1')
             if not Path('/sys/class/net/wlan0').exists():
                 raise RuntimeError('Station operation returned without wlan0')
-            save('station-ready', calibration_bytes=6144)
+            # Missing diagnostics must never stop a working connection.
+            try:
+                log_policy = reduce_stats_logging()
+            except (OSError, ValueError) as error:
+                print(f'Wi-Fi statistics logging unchanged or unverified: {error}', file=sys.stderr)
+                log_policy = 'unverified'
+            save('station-ready', calibration_bytes=6144, statistics_logging=log_policy)
         else:
             if DEVICE.exists():
                 write_control(b'0')
