@@ -80,6 +80,8 @@ def repository_status(versions, after):
     found = {r[1]: r[2] for r in rows}
     if found.keys() != FEATURES.keys() or found != {n: p['version'] for n, p in repo['packages'].items()}:
         raise RuntimeError('Desktop packages do not match the selected repository.')
+    if manifest['desktop_components'] != found or manifest['desktop_lock_sha256'] != repo['lock_sha256']:
+        raise RuntimeError('The platform record and the desktop repository disagree.')
     if after and any(versions.get(n) != v for n, v in found.items()):
         raise RuntimeError('Installed desktop differs from the selected repository.')
     return dict(name=name, packages=found, lock_sha256=repo['lock_sha256'])

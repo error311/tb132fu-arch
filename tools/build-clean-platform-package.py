@@ -169,6 +169,11 @@ manifest = dict(version=1, source_commit=subprocess.check_output(
     public_hardware_qualified=False, no_human_accounts_or_personal_root=True)
 if repository:
     manifest['desktop_repository'] = repository
+    # This is the clean image selection. A preserving update may keep
+    # older feature-compatible GNOME packages until the next full upgrade.
+    manifest['desktop_components'] = {
+        name: item['version'] for name, item in repository['packages'].items()}
+    manifest['desktop_lock_sha256'] = repository['lock_sha256']
 files['usr/share/purepixel/platform-profile.json'] = ((json.dumps(manifest, indent=2) + '\n').encode(), 0o644)
 # Keep the precise factory build in the source lock. Require the programs
 # and versioned tablet features in pacman so later patched point releases
