@@ -4,5 +4,5 @@
   "description": "Use 120 Hz for sustained app updates and 60 Hz at idle. Ignore cursor and menu repaints, and keep the current rate during Overview and window transitions.",
   "shell-version": ["51"],
   "settings-schema": "org.purepixel.tb132fu.tablet",
-  "version": 4
+  "version": 5
 }

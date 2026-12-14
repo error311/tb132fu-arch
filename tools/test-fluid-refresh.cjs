@@ -189,15 +189,33 @@ function harness(initial = LOW) {
             assert.equal(p.paint(t, false), false, 'Ignore short tap feedback');
         assert.equal(p.paint(300, false), false, 'Do not combine separate bursts');
         p.shellMotion(330);
-        for (const t of [333, 403, 449, 450, 490, 530, 570])
+        for (const t of [333, 403, 449, 450, 490, 530, 570, 610, 680, 750, 820, 890, 949])
             assert.equal(p.paint(t, false), false);
-        assert.equal(p.paint(610, false), true, 'Sustained content must still boost');
-        p.switched(615);
-        for (let t = 620; t < 2115; t += 20) assert.equal(p.paint(t, true), false);
-        assert.equal(p.paint(2120, true), false);
-        assert.equal(p.paint(2160, true), false);
-        assert.equal(p.paint(2200, true), true);
-        assert.equal(p.idleDelay(4400), 0);
+        assert.equal(p.paint(950, false), true, 'Sustained content must still boost');
+        p.switched(955);
+        for (let t = 960; t < 2455; t += 20) assert.equal(p.paint(t, true), false);
+        assert.equal(p.paint(2460, true), false);
+        assert.equal(p.paint(2500, true), false);
+        assert.equal(p.paint(2540, true), true);
+        assert.equal(p.idleDelay(4740), 0);
+    }
+    for (const [count, spacing] of [[11, 33], [21, 17]]) {
+        const {controller: c} = harness();
+        for (const start of [1000, 1600, 3200]) {
+            for (let i = 0; i < count; i++)
+                assert.equal(c._policy.paint(start + i * spacing, false), false,
+                    'An isolated short animation must not change the display mode');
+        }
+    }
+    for (const period of [42, 33, 20, 17]) {
+        const {controller: c} = harness();
+        const p = c._policy;
+        const first = Array.from({length: 50}, (_, i) => i * period)
+            .find(t => p.paint(t, false));
+        assert.ok(first >= 500 && first < 500 + period, 'Boost sustained content without polling');
+        p.shellMotion(first + 30);
+        for (let t = first + 60; t < first + 640; t += period)
+            assert.equal(p.paint(t, false), false, 'A gesture starts a new observation interval');
     }
     {
         const {controller: c, state: s, shell, advance, timers} = harness();
@@ -242,7 +260,9 @@ function harness(initial = LOW) {
         for (let i = 0; i < 14; i++) app.emit('damaged');
         frame();
         assert.equal(c._policy.paintCount, 1, 'Coalesce multiple surface commits in one paint');
-        for (let i = 0; i < 8; i++) frame(true);
+        for (let i = 0; i < 24; i++) frame(true);
+        assert.deepEqual(s.applies, [], 'Do not switch in the middle of a short animation');
+        frame(true);
         await c._syncPromise;
         assert.deepEqual(s.applies, [HIGH]);
         assert.equal(c._toggle.subtitle, '120 Hz · auto');

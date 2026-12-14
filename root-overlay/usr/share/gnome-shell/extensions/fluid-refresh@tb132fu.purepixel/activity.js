@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // No polling or hardware access. Times are monotonic milliseconds.
+// A short GTK animation can repaint for 350–400 ms. Switching during its
+// last few frames is costly and carries 120 Hz into the next Shell gesture.
+const SUSTAINED_PAINT_MS = 500;
+
 export class ActivityPolicy {
     constructor() {
         this.lastActivity = 0;
@@ -35,8 +39,7 @@ export class ActivityPolicy {
         }
         this.lastPaint = now;
         this.paintCount++;
-        if (this.paintCount < 3 ||
-            (!high && (this.paintCount < 5 || now - this.burstStart < 160)))
+        if (this.paintCount < 3 || (!high && now - this.burstStart < SUSTAINED_PAINT_MS))
             return false;
         this._resetBurst();
         this.lastActivity = now;
