@@ -37,7 +37,13 @@ for relative in ['root-overlay/etc/tb132fu/native-graphics.env',
     assert 'PANVK_KBASE_DRI3=1' in configuration
     assert 'MOZ_DRM_DEVICE=/dev/dri/card0' in configuration
 desktop_versions = {p['name']: p['version'] for p in desktop_lock['packages']}
-assert set(desktop_versions) == {'gnome-shell', 'gnome-settings-daemon', 'gnome-control-center'}
+desktop_features = {
+    'gnome-control-center': 'purepixel-tb132fu-settings=1',
+    'gnome-settings-daemon': 'purepixel-tb132fu-zero-lux=1',
+    'gnome-shell': 'purepixel-tb132fu-brightness=1',
+    'mutter': 'purepixel-tb132fu-panel=1',
+}
+assert set(desktop_versions) == set(desktop_features) - {'mutter'}
 assert all(v and all(c in '0123456789.:-' for c in v) for v in desktop_versions.values())
 a.record.mkdir(parents=True)
 files = {}
@@ -124,17 +130,18 @@ for name in files:
     assert b'/home/' not in files[name][0], name
 manifest = dict(version=1, source_commit=subprocess.check_output(
     ['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip(),
-    desktop_components=desktop_versions,
+    desktop_components=desktop_versions, desktop_features=desktop_features,
     graphics_runtime=graphics_lock,
     desktop_lock_sha256=hashlib.sha256((source / 'native-components-lock.json').read_bytes()).hexdigest(),
     files_sha256={n: hashlib.sha256(d).hexdigest() for n, (d, _) in files.items()},
     links=links, per_device_firmware_and_calibration_required=True,
     public_hardware_qualified=False, no_human_accounts_or_personal_root=True)
 files['usr/share/purepixel/platform-profile.json'] = ((json.dumps(manifest, indent=2) + '\n').encode(), 0o644)
-# These features are in the qualified GNOME patches, not separately built
-# virtual packages. Keep the matched desktop cohort until a tested successor.
-desktop_dependencies = ''.join('depend = ' + name + '=' + version + '\n'
-                               for name, version in sorted(desktop_versions.items()))
+# Keep the precise factory build in the source lock. Require the programs
+# and versioned tablet features in pacman so later patched point releases
+# can upgrade together without changing the managed platform package.
+desktop_dependencies = ''.join(f'depend = {name}\ndepend = {feature}\n'
+                               for name, feature in sorted(desktop_features.items()))
 info = (f'pkgname = purepixel-tb132fu-platform\npkgver = 0.1-{a.package_release}\n'
         'pkgdesc = Native TB132FU hardware and standard first-user GNOME integration\n'
         f'arch = aarch64\nbuilddate = {int(time.time())}\n'
@@ -148,8 +155,7 @@ info = (f'pkgname = purepixel-tb132fu-platform\npkgver = 0.1-{a.package_release}
         'depend = plymouth\n'
         'depend = alsa-utils\ndepend = purepixel-tb132fu-kernel-support\n'
         f"depend = {graphics_lock['package']}={graphics_lock['package_version']}\n"
-        'depend = purepixel-tb132fu-sensor-proxy\n'
-        'depend = purepixel-tb132fu-panel=1\n').encode()
+        'depend = purepixel-tb132fu-sensor-proxy\n').encode()
 install_script = b'''post_install() {
   systemd-hwdb update
 }
