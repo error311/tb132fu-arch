@@ -85,7 +85,7 @@ selected += ['etc/udev/hwdb.d/61-tb132fu-pen.hwdb',
              'usr/share/glib-2.0/schemas/90-tb132fu-tablet.gschema.override',
              'usr/share/glib-2.0/schemas/org.purepixel.tb132fu.tablet.gschema.xml']
 selected += ['usr/share/gnome-shell/extensions/fluid-refresh@tb132fu.purepixel/' + n
-             for n in ['metadata.json', 'activity.js', 'extension.js']]
+             for n in ['metadata.json', 'activity.js', 'extension.js', 'workspace.js']]
 for name in selected:
     path = source / 'root-overlay' / name
     assert path.is_file() and not path.is_symlink(), name

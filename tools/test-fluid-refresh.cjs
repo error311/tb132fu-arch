@@ -18,9 +18,27 @@ function deferred() {
     const promise = new Promise(r => { resolve = r; });
     return {promise, resolve};
 }
+function appWindow() {
+    const callbacks = new Map();
+    let id = 0;
+    return {
+        mapped: true, showing: true, dead: false,
+        is_destroyed() { return this.dead; },
+        get_meta_window() { return {showing_on_its_workspace: () => this.showing}; },
+        connect(name, fn) { callbacks.set(++id, {name, fn}); return id; },
+        disconnect(n) { assert.ok(callbacks.delete(n)); },
+        emit(name) {
+            for (const cb of [...callbacks.values()])
+                if (cb.name === name) cb.fn(this);
+            if (name === 'destroy') this.dead = true;
+        },
+        get listenerCount() { return callbacks.size; },
+    };
+}
 function harness(initial = LOW) {
     const state = {mode: initial, reads: 0, applies: [], enabled: true, errors: [], holdRead: null, holdApply: null};
-    const shell = {overview: {visible: false}, wm: {}};
+    const shell = {overview: {visible: false}, wm: {}, modalCount: 0,
+        panel: {menuManager: {activeMenu: null}}};
     const timers = new Map();
     let now = 1000, nextId = 1;
     const advance = ms => {
@@ -50,6 +68,7 @@ function harness(initial = LOW) {
     const controller = new context.Controller(settings);
     Object.assign(controller, {_ready: true, _busy: false, _failed: false,
         _monitorEpoch: 0, _actualEpoch: -1, _connections: [], _timer: 0,
+        _quickMenu: {isOpen: false, actor: {mapped: false}},
         _policy: new context.Policy(), _toggle: {subtitle: ''}});
     controller._proxy = {
         PowerSaveMode: 0, HasExternalMonitor: false,
@@ -180,5 +199,93 @@ function harness(initial = LOW) {
         assert.equal(p.paint(2200, true), true);
         assert.equal(p.idleDelay(4400), 0);
     }
-    console.log('Refresh controller PASS including Shell transitions, idle restoration and sustained motion');
+    {
+        const {controller: c, state: s, shell, advance, timers} = harness();
+        const app = appWindow();
+        c._watchWindow(null);
+        c._watchWindow(app);
+        c._watchWindow(app);
+        assert.equal(app.listenerCount, 2);
+        const frame = (damage = false) => {
+            advance(20);
+            if (damage) app.emit('damaged');
+            c._afterPaint();
+        };
+        c._changed(); await c._syncPromise;
+        assert.equal(c._toggle.subtitle, '60 Hz · auto');
+        for (let i = 0; i < 180; i++) frame();
+        assert.equal(s.reads, 1, 'A software cursor must not cause a mode query');
+        c._quickMenu.isOpen = c._quickMenu.actor.mapped = true;
+        c._shellMotion();
+        for (let i = 0; i < 50; i++) frame(true);
+        c._quickMenu.isOpen = false;
+        c._shellMotion();
+        for (let i = 0; i < 20; i++) frame(true); // fade is still mapped
+        c._quickMenu.actor.mapped = false;
+        c._shellMotion();
+        for (let i = 0; i < 8; i++) frame(true); // last client repaints
+        shell.wm._workspaceAnimation = {_switchData: {}};
+        for (let i = 0; i < 24; i++) frame(true);
+        shell.wm._workspaceAnimation._switchData = null;
+        shell.overview.visible = true;
+        for (let i = 0; i < 75; i++) frame(true);
+        shell.overview.visible = false; c._shellMotion();
+        shell.modalCount = 1;
+        for (let i = 0; i < 24; i++) frame(true);
+        shell.modalCount = 0;
+        app.showing = false;
+        for (let i = 0; i < 24; i++) frame(true);
+        app.showing = true; app.mapped = false;
+        for (let i = 0; i < 24; i++) frame(true);
+        assert.deepEqual(s.applies, []);
+        app.mapped = true;
+        for (let i = 0; i < 14; i++) app.emit('damaged');
+        frame();
+        assert.equal(c._policy.paintCount, 1, 'Coalesce multiple surface commits in one paint');
+        for (let i = 0; i < 8; i++) frame(true);
+        await c._syncPromise;
+        assert.deepEqual(s.applies, [HIGH]);
+        assert.equal(c._toggle.subtitle, '120 Hz · auto');
+        c._quickMenu.isOpen = c._quickMenu.actor.mapped = true;
+        c._shellMotion();
+        advance(2200); await c._syncPromise;
+        assert.deepEqual(s.applies, [HIGH, LOW], 'An idle open menu may return to 60 Hz');
+        assert.equal(c._toggle.subtitle, '60 Hz · auto');
+        app.emit('destroy');
+        assert.equal(app.listenerCount, 0);
+        assert.equal(c._actors.size, 0);
+        c._watchWindow(app);
+        assert.equal(c._actors.size, 0);
+        const live = appWindow();
+        c._watchWindow(live);
+        await c.stop();
+        assert.equal(live.listenerCount, 0);
+        assert.equal(timers.size, 0);
+        assert.deepEqual(s.errors, []);
+    }
+    {
+        const {controller: c, state: s} = harness(HIGH);
+        s.enabled = false;
+        c._changed(); await c._syncPromise;
+        assert.equal(c._toggle.subtitle, '120 Hz · fixed');
+        s.mode = LOW; c._monitorEpoch++;
+        await c._observeExternalChange();
+        assert.equal(c._toggle.subtitle, '60 Hz · fixed');
+        s.enabled = true;
+        c._changed(); await c._syncPromise;
+        assert.equal(c._toggle.subtitle, '60 Hz · auto');
+        const wait = deferred(); s.holdRead = wait;
+        c._boost(); await tick();
+        c._quickMenu.isOpen = true;
+        wait.resolve(); await c._syncPromise;
+        assert.deepEqual(s.applies, [], 'Menu opened while a rate request was reading state');
+        c._quickMenu.isOpen = false;
+        c._boost(); await c._syncPromise;
+        s.enabled = false;
+        c._changed(); await c._syncPromise;
+        assert.equal(c._toggle.subtitle, '60 Hz · fixed');
+        assert.equal(s.mode, LOW);
+        await c.stop();
+    }
+    console.log('Refresh controller PASS including client damage, menus, labels, teardown and mode restoration');
 })().catch(error => { console.error(error); process.exitCode = 1; });

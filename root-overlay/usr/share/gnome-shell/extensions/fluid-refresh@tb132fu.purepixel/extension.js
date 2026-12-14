@@ -6,6 +6,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import {QuickToggle, SystemIndicator} from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import {ActivityPolicy} from './activity.js';
+import {installOverviewReuse} from './workspace.js';
 
 const IFACE = `<node><interface name="org.gnome.Mutter.DisplayConfig">
 <method name="GetCurrentState"><arg type="u" direction="out"/>
@@ -22,6 +23,7 @@ const IFACE = `<node><interface name="org.gnome.Mutter.DisplayConfig">
 const DisplayConfig = Gio.DBusProxy.makeProxyWrapper(IFACE);
 const HIGH = '2560x1536@120.000';
 const LOW = '2560x1536@60.000';
+const OBSERVE = Symbol('current mode');
 const now = () => GLib.get_monotonic_time() / 1000;
 function unpack(v) {
     if (v instanceof GLib.Variant)
@@ -56,6 +58,8 @@ class RefreshController {
     constructor(settings) {
         this._settings = settings;
         this._alive = true;
+        this._actors = new Map();
+        this._clientFrame = false;
     }
 
     start() {
@@ -69,6 +73,7 @@ class RefreshController {
         this._actualEpoch = -1;
         this._connections = [];
         this._policy = new ActivityPolicy();
+        this._releaseOverview = installOverviewReuse();
         this._indicator = new SystemIndicator();
         this._toggle = new QuickToggle({title: 'Fluid refresh',
             subtitle: '60–120 Hz', iconName: 'view-refresh-symbolic', toggleMode: true});
@@ -97,7 +102,7 @@ class RefreshController {
                 this._policy.input(now());
                 // Input keeps an active display fast. At idle, the resulting
                 // frames tell us whether there is sustained content to boost.
-                if (this._actual === HIGH && !this._shellBusy())
+                if (this._actual === HIGH && !this._shellBusy() && !this._menuBusy())
                     this._boost();
             }
             return Clutter.EVENT_PROPAGATE;
@@ -116,14 +121,19 @@ class RefreshController {
         this._connect(Main.overview, 'showing', gestureActivity);
         this._connect(Main.overview, 'hiding', gestureActivity);
         this._connect(Main.overview, 'hidden', gestureActivity);
-        this._connect(global.stage, 'after-paint', () => {
-            if (!this._canRun())
-                return;
-            if (this._shellBusy())
-                this._shellMotion();
-            else if (this._policy.paint(now(), this._actual === HIGH))
-                this._boost();
-        });
+        this._quickMenu = Main.panel.statusArea.quickSettings.menu;
+        this._connect(this._quickMenu, 'open-state-changed', gestureActivity);
+        this._connect(this._quickMenu, 'menu-closed', gestureActivity);
+        // The cursor is composited on the tablet. Stage redraws alone can be
+        // cursor movement or a Shell fade. Count frames containing actual
+        // Wayland client damage, including video on a subsurface.
+        for (const actor of global.get_window_actors())
+            this._watchWindow(actor);
+        this._connect(global.display, 'window-created', (_display, window) =>
+            this._watchWindow(window.get_compositor_private()));
+        this._connect(global.window_manager, 'map', (_wm, actor) =>
+            this._watchWindow(actor));
+        this._connect(global.stage, 'after-paint', () => this._afterPaint());
         this._proxy = new DisplayConfig(Gio.DBus.session, 'org.gnome.Mutter.DisplayConfig',
             '/org/gnome/Mutter/DisplayConfig', (_proxy, error) => {
                 if (error) {
@@ -164,6 +174,45 @@ class RefreshController {
         this._connections.push([object, object.connect(signal, callback)]);
     }
 
+    _watchWindow(actor) {
+        if (!actor || this._actors.has(actor) || actor.is_destroyed())
+            return;
+        const damage = actor.connect('damaged', () => {
+            if (!this._clientFrame && actor.mapped && !actor.is_destroyed() &&
+                actor.get_meta_window()?.showing_on_its_workspace())
+                this._clientFrame = true;
+        });
+        const destroy = actor.connect('destroy', () => this._unwatchWindow(actor));
+        this._actors.set(actor, [damage, destroy]);
+    }
+
+    _unwatchWindow(actor) {
+        const ids = this._actors.get(actor);
+        if (!ids)
+            return;
+        this._actors.delete(actor);
+        for (const id of ids)
+            actor.disconnect(id);
+    }
+
+    _menuBusy() {
+        // isOpen becomes false at the *start* of closing. The actor remains
+        // mapped through the closing animation. A stationary menu may idle.
+        return Main.modalCount > 0 || this._quickMenu?.isOpen ||
+            this._quickMenu?.actor?.mapped || Boolean(Main.panel?.menuManager?.activeMenu);
+    }
+
+    _afterPaint() {
+        const clientFrame = this._clientFrame;
+        this._clientFrame = false;
+        if (!this._canRun())
+            return;
+        if (this._shellBusy())
+            this._shellMotion();
+        else if (clientFrame && !this._menuBusy() && this._policy.paint(now(), this._actual === HIGH))
+            this._boost();
+    }
+
     _canRun() {
         return this._alive && this._ready && this._settings.get_boolean('fluid-refresh-enabled') &&
             !this._failed && this._proxy.PowerSaveMode === 0 && !this._proxy.HasExternalMonitor;
@@ -178,6 +227,7 @@ class RefreshController {
     }
 
     _shellMotion() {
+        this._clientFrame = false;
         if (!this._canRun())
             return;
         this._policy.shellMotion(now());
@@ -186,6 +236,18 @@ class RefreshController {
             this._clearTimer();
         else if (this._actual === HIGH || this._busy)
             this._armIdle();
+    }
+
+    _showMode() {
+        if (!this._alive || !this._toggle)
+            return;
+        if (this._proxy?.HasExternalMonitor) {
+            this._toggle.subtitle = 'External display';
+            return;
+        }
+        const hz = this._actual === HIGH ? 120 : this._actual === LOW ? 60 : null;
+        const control = this._settings.get_boolean('fluid-refresh-enabled') ? 'auto' : 'fixed';
+        this._toggle.subtitle = hz ? `${hz} Hz · ${control}` : '60–120 Hz';
     }
 
     _clearTimer() {
@@ -219,11 +281,14 @@ class RefreshController {
 
     _changed() {
         this._clearTimer();
+        this._clientFrame = false;
+        this._showMode();
         if (this._canRun()) {
-            this._policy.input(now());
-            this._boost();
-        } else if (this._saved) {
-            this._request(this._saved);
+            // Login, unlocking and enabling the switch are not a frame burst.
+            this._policy.shellMotion(now());
+            this._request(OBSERVE);
+        } else if (this._ready) {
+            this._request(this._saved ?? OBSERVE);
         }
     }
 
@@ -256,6 +321,7 @@ class RefreshController {
                 this._saved = state.current;
                 this._settings.set_boolean('fluid-refresh-enabled', false);
             }
+            this._showMode();
         } catch (error) {
             console.error(`TB132FU refresh observation: ${error.message}`);
         }
@@ -295,12 +361,18 @@ class RefreshController {
                 this._saved ??= state.current;
                 this._actual = state.current;
                 this._actualEpoch = state.epoch;
+                this._showMode();
                 const target = this._alive ? this._desired : this._saved;
+                if (target === OBSERVE) {
+                    if (state.current === HIGH && !Main.overview.visible)
+                        this._armIdle();
+                    break;
+                }
                 if (target === state.current)
                     break;
                 // An animation can start while GetCurrentState is in flight.
                 // A disabled controller still owns restoration of the saved rate.
-                if (this._canRun() && this._shellBusy()) {
+                if (this._canRun() && (this._shellBusy() || (target === HIGH && this._menuBusy()))) {
                     this._shellMotion();
                     break;
                 }
@@ -319,8 +391,7 @@ class RefreshController {
                 await this._proxy.ApplyMonitorsConfigAsync(state.serial, 1,
                     [[l[0], l[1], l[2], l[3], l[4], [['DSI-1', target, options]]]], props);
                 this._actual = target;
-                if (this._alive)
-                    this._toggle.subtitle = target === HIGH ? '120 Hz · active' : '60 Hz · idle';
+                this._showMode();
                 console.log(`TB132FU fluid refresh: ${target}`);
                 if (target === this._desired)
                     break;
@@ -339,9 +410,15 @@ class RefreshController {
     stop() {
         this._alive = false;
         this._clearTimer();
+        this._releaseOverview?.();
+        this._releaseOverview = null;
         for (const [object, id] of this._connections ?? [])
             object.disconnect(id);
         this._connections = [];
+        for (const actor of this._actors.keys())
+            this._unwatchWindow(actor);
+        this._clientFrame = false;
+        this._quickMenu = null;
         if (this._monitorSignal)
             this._proxy.disconnectSignal(this._monitorSignal);
         for (const item of this._indicator?.quickSettingsItems ?? [])
