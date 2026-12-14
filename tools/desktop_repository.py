@@ -15,6 +15,9 @@ import tempfile
 
 NAME = 'purepixel-tb132fu'
 PREFIX = 'usr/share/purepixel/desktop'
+# The unmodified pacman.conf shipped with K7. Qualify a changed factory
+# configuration before selecting it for automatic first-boot setup.
+STOCK_CONFIG = '73cfbc401786a7b08c9ed61dbe000b78994e060d8b5a5b14d6de4a037fdc3d5f'
 FEATURES = {
     'gnome-control-center': 'purepixel-tb132fu-settings=1',
     'gnome-settings-daemon': 'purepixel-tb132fu-zero-lux=1',
@@ -167,5 +170,6 @@ def bundle(repo, lock_path, expected_hash):
             for key, value in expected.items():
                 require(fields.get('%' + key + '%') == [value], 'Wrong ' + key + ' for ' + name)
             check_package(data, name, version, fields)
-    profile = dict(name=NAME, fingerprint=fp, lock_sha256=expected_hash, packages=lock['packages'])
+    profile = dict(name=NAME, fingerprint=fp, lock_sha256=expected_hash, packages=lock['packages'],
+                   stock_config_sha256=STOCK_CONFIG)
     return profile, {PREFIX + '/' + name: (data, 0o644) for name, data in out.items()}

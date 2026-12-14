@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Read-only GNOME package preflight. Use after staging current sync DBs in a disposable Arch root."""
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -43,12 +44,55 @@ def upstream_versions(versions):
     return found, ahead
 
 
+def repository_status(versions, after):
+    """Verify the priority and loaded sync database, including stale and absent snapshots."""
+    public = Path('/usr/share/purepixel')
+    manifest = json.loads((public / 'platform-profile.json').read_text())
+    repo = manifest.get('desktop_repository')
+    if not repo or repo.get('name') != 'purepixel-tb132fu':
+        raise RuntimeError('No verified desktop snapshot is packaged.')
+    name = repo['name']
+    order = execute('pacman-conf', '--repo-list')
+    if order.returncode or order.stdout.splitlines()[:1] != [name]:
+        raise RuntimeError('The tablet repository must precede the distribution repositories.')
+    location = execute('pacman-conf', '-r', name, 'Server')
+    if location.returncode or location.stdout.splitlines() != ['file://' + str(public / 'desktop')]:
+        raise RuntimeError('Unexpected desktop repository location.')
+    levels = execute('pacman-conf', '-r', name, 'SigLevel')
+    required = {'DatabaseRequired', 'DatabaseTrustedOnly', 'PackageRequired', 'PackageTrustedOnly'}
+    if levels.returncode or set(levels.stdout.splitlines()) != required:
+        raise RuntimeError('Require trusted signatures on the desktop database and packages.')
+    db = execute('pacman-conf', 'DBPath')
+    if db.returncode or not db.stdout.strip().startswith('/'):
+        raise RuntimeError('Could not locate the active pacman database.')
+    sync = Path(db.stdout.strip()) / 'sync'
+    for suffix in ('.db', '.db.sig'):
+        filename = name + suffix
+        path = public / 'desktop' / filename
+        expected = manifest['files_sha256'][str(path.relative_to('/'))]
+        for copy in (path, sync / filename):
+            if not copy.is_file() or copy.is_symlink() or hashlib.sha256(copy.read_bytes()).hexdigest() != expected:
+                raise RuntimeError('Missing or stale desktop index. Rehearse a full refresh and upgrade.')
+    packages = execute('pacman', '-Sl', name)
+    rows = [row.split() for row in packages.stdout.splitlines()]
+    if packages.returncode or len(rows) != len(FEATURES) or any(len(r) < 3 or r[0] != name for r in rows):
+        raise RuntimeError('Could not inventory the four desktop packages.')
+    found = {r[1]: r[2] for r in rows}
+    if found.keys() != FEATURES.keys() or found != {n: p['version'] for n, p in repo['packages'].items()}:
+        raise RuntimeError('Desktop packages do not match the selected repository.')
+    if after and any(versions.get(n) != v for n, v in found.items()):
+        raise RuntimeError('Installed desktop differs from the selected repository.')
+    return dict(name=name, packages=found, lock_sha256=repo['lock_sha256'])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--after-upgrade', action='store_true',
                         help='also reject an incomplete upgrade or unapplied package changes')
     parser.add_argument('--require-current', action='store_true',
                         help='report failure if an upstream desktop component is newer')
+    parser.add_argument('--require-repository', action='store_true',
+                        help='verify the selected signed repository on a candidate with refreshed sync DBs')
     args = parser.parse_args()
     if Path('/var/lib/pacman/db.lck').exists():
         sys.exit('A package transaction is active or needs recovery.')
@@ -70,6 +114,12 @@ def main():
         errors.append(str(err))
     if args.require_current and ahead:
         errors.append('Review tablet patches for newer upstream packages: ' + ', '.join(sorted(ahead)))
+    repository = None
+    if args.require_repository:
+        try:
+            repository = repository_status(versions, args.after_upgrade)
+        except (OSError, RuntimeError, KeyError, ValueError, TypeError) as err:
+            errors.append(str(err))
     holds = {}
     for name in ['IgnorePkg', 'IgnoreGroup']:
         found = execute('pacman-conf', name)
@@ -88,6 +138,7 @@ def main():
         if args.after_upgrade and pending:
             errors.append('The repeat transaction still proposes upgrades.')
     print(json.dumps(dict(versions=versions, upstream=upstream, upstream_ahead=ahead,
+                          repository=repository,
                           holds=holds, transaction_size=len(pending) if not plan.returncode else None,
                           desktop_updates=[p for p in pending if p[1] in versions],
                           database_check=database.returncode, problems=errors), indent=2))

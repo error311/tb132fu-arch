@@ -16,7 +16,6 @@ DIR = Path('/usr/share/purepixel/desktop')
 CONF = Path('/etc/pacman.conf')
 STATE = Path('/var/lib/tb132fu/desktop-repository.json')
 PENDING = STATE.with_suffix('.pending')
-STOCK = '73cfbc401786a7b08c9ed61dbe000b78994e060d8b5a5b14d6de4a037fdc3d5f'
 BLOCK = (f'[{NAME}]\nSigLevel = Required TrustedOnly\nServer = file://{DIR}\n\n').encode()
 LOCK = Path('/var/lib/pacman/db.lck')
 KEYRING = '/etc/pacman.d/gnupg'
@@ -74,8 +73,7 @@ def record(path, obj):
     write(path, (json.dumps(obj, sort_keys=True) + '\n').encode())
 
 
-def verify_bundle():
-    profile = json.loads(read(DIR.parent / 'platform-profile.json'))
+def verify_bundle(profile):
     repo = profile['desktop_repository']
     require(repo['name'] == NAME and re.fullmatch('[0-9A-F]{40}', repo['fingerprint']),
             'Missing desktop signing identity')
@@ -92,7 +90,11 @@ def verify_bundle():
 
 
 def known(fp):
-    output = run('/usr/bin/gpg', '--homedir', KEYRING, '--no-options', '--batch',
+    # Pacman keeps its public database readable by non-root package queries.
+    directory = Path(KEYRING).lstat()
+    require(stat.S_ISDIR(directory.st_mode) and directory.st_uid == directory.st_gid == 0 and
+            not directory.st_mode & 0o022, 'Unsafe pacman keyring directory')
+    output = run('/usr/bin/gpg', '--homedir', KEYRING, '--no-options', '--batch', '--no-permission-warning',
                  '--with-colons', '--list-keys')
     return any(l.startswith('fpr:') and l.split(':')[9] == fp for l in output.splitlines())
 
@@ -137,13 +139,15 @@ def setup(mode):
         baseline = before.replace(BLOCK, b'', 1)
     else:
         baseline = before
-    if digest(baseline) != STOCK or (BLOCK in before and not (pending or previous.get('enabled'))):
+    profile = json.loads(read(DIR.parent / 'platform-profile.json'))
+    stock = profile['desktop_repository']['stock_config_sha256']
+    if digest(baseline) != stock or (BLOCK in before and not (pending or previous.get('enabled'))):
         if mode == 'first-boot' and not pending:
             print('Custom pacman configuration left unchanged. Review the desktop repository manually.')
             record(STATE, {'enabled': False, 'custom': True})
             return
         raise RuntimeError('Automatic setup requires the original TB132FU pacman configuration')
-    fp = verify_bundle()
+    fp = verify_bundle(profile)
     proposed = baseline.replace(b'[core]\n', BLOCK + b'[core]\n', 1)
     require(BLOCK in proposed and before in (proposed, baseline), 'Unexpected configuration')
     receipt = pending or (previous if previous.get('enabled') else {})
