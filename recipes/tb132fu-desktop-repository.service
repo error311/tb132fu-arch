@@ -1,0 +1,17 @@
+[Unit]
+Description=Configure the signed TB132FU desktop repository on a stock Arch installation
+Requires=tb132fu-pacman-keyring.service
+After=tb132fu-pacman-keyring.service
+Before=display-manager.service
+ConditionPathExists=|!/var/lib/tb132fu/desktop-repository.json
+ConditionPathExists=|/var/lib/tb132fu/desktop-repository.pending
+
+[Service]
+Type=oneshot
+ExecCondition=/usr/bin/python3 /usr/lib/tb132fu/boot_context.py require-arch
+ExecStart=/usr/lib/tb132fu/desktop-repository first-boot
+UMask=0077
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

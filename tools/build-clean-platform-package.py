@@ -9,13 +9,20 @@ import re
 import subprocess
 import tarfile
 import time
+from desktop_repository import FEATURES, bundle
 
 p = argparse.ArgumentParser()
 p.add_argument('--work-root', type=Path, required=True)
 p.add_argument('--output', type=Path, required=True)
 p.add_argument('--record', type=Path, required=True)
 p.add_argument('--package-release', type=int, default=1)
+p.add_argument('--desktop-repository', type=Path, help='Signed ARM64 pacman repository and certificate.gpg')
+p.add_argument('--desktop-lock', type=Path, help='Independently selected desktop package and signer lock')
+p.add_argument('--desktop-lock-sha256', help='Expected lock digest from the release job')
 a = p.parse_args()
+desktop_options = (a.desktop_repository, a.desktop_lock, a.desktop_lock_sha256)
+if any(value is not None for value in desktop_options) and not all(desktop_options):
+    p.error('select the signed repository, desktop lock and its digest together')
 source = Path(__file__).resolve().parents[1]
 assert not a.output.exists() and not a.record.exists()
 assert 1 <= a.package_release <= 999
@@ -37,14 +44,10 @@ for relative in ['root-overlay/etc/tb132fu/native-graphics.env',
     assert 'PANVK_KBASE_DRI3=1' in configuration
     assert 'MOZ_DRM_DEVICE=/dev/dri/card0' in configuration
 desktop_versions = {p['name']: p['version'] for p in desktop_lock['packages']}
-desktop_features = {
-    'gnome-control-center': 'purepixel-tb132fu-settings=1',
-    'gnome-settings-daemon': 'purepixel-tb132fu-zero-lux=1',
-    'gnome-shell': 'purepixel-tb132fu-brightness=1',
-    'mutter': 'purepixel-tb132fu-panel=1',
-}
+desktop_features = FEATURES
 assert set(desktop_versions) == set(desktop_features) - {'mutter'}
 assert all(v and all(c in '0123456789.:-' for c in v) for v in desktop_versions.values())
+repository, snapshot = bundle(*desktop_options) if a.desktop_repository else (None, {})
 a.record.mkdir(parents=True)
 files = {}
 scripts = ['boot_context.py', 'charging-init', 'cpu-idle-init', 'normal-power-init',
@@ -124,10 +127,38 @@ links = {
     'etc/systemd/system/mkinitcpio-generate-shutdown-ramfs.service': '/dev/null',
     'etc/systemd/system/multi-user.target.wants/tb132fu-pacman-keyring.service': '../tb132fu-pacman-keyring.service',
 }
+if repository:
+    unit = 'tb132fu-desktop-repository.service'
+    if files.keys() & snapshot.keys():
+        raise ValueError('Desktop repository ownership conflict')
+    files.update(snapshot)
+    files['usr/lib/tb132fu/desktop-repository'] = (
+        (source / 'recipes/desktop-repository').read_bytes(), 0o755)
+    files['etc/systemd/system/' + unit] = ((source / 'recipes' / unit).read_bytes(), 0o644)
+    links['etc/systemd/system/multi-user.target.wants/' + unit] = '../' + unit
 for name in files:
     assert not any(x in name for x in ['.ssh', 'board-calibration', 'native-bluetooth.conf', 'php', 'FileRise'])
     assert not name.startswith(('home/', 'var/lib/bluetooth/'))
-    assert b'/home/' not in files[name][0], name
+    data = files[name][0]
+    if name in snapshot and name.endswith(('.pkg.tar.xz', '.pkg.tar.zst')):
+        # bundle() already verified the signature, package digest and identity.
+        # Check actual package paths. GNOME embeds demo video source paths.
+        import posixpath
+        with tarfile.open(fileobj=io.BytesIO(data), mode='r:*') as package:
+            for member in package:
+                path = Path(member.name)
+                if path.is_absolute() or '..' in path.parts or not path.parts:
+                    raise ValueError('Invalid desktop package path')
+                if member.name != '.PKGINFO' and path.parts[0] not in ('etc', 'usr'):
+                    raise ValueError('Unexpected desktop package directory')
+                if member.issym():
+                    target = posixpath.normpath(posixpath.join(str(path.parent), member.linkname))
+                    if not target.startswith(('etc/', 'usr/')):
+                        raise ValueError('Unexpected desktop package link')
+                elif not (member.isfile() or member.isdir()):
+                    raise ValueError('Unexpected desktop package entry')
+    else:
+        assert b'/home/' not in data, name
 manifest = dict(version=1, source_commit=subprocess.check_output(
     ['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip(),
     desktop_components=desktop_versions, desktop_features=desktop_features,
@@ -136,6 +167,8 @@ manifest = dict(version=1, source_commit=subprocess.check_output(
     files_sha256={n: hashlib.sha256(d).hexdigest() for n, (d, _) in files.items()},
     links=links, per_device_firmware_and_calibration_required=True,
     public_hardware_qualified=False, no_human_accounts_or_personal_root=True)
+if repository:
+    manifest['desktop_repository'] = repository
 files['usr/share/purepixel/platform-profile.json'] = ((json.dumps(manifest, indent=2) + '\n').encode(), 0o644)
 # Keep the precise factory build in the source lock. Require the programs
 # and versioned tablet features in pacman so later patched point releases

@@ -1,0 +1,189 @@
+#!/usr/bin/python3 -I
+"""Enable the signed desktop snapshot once on a stock TB132FU pacman configuration."""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import tempfile
+
+NAME = 'purepixel-tb132fu'
+DIR = Path('/usr/share/purepixel/desktop')
+CONF = Path('/etc/pacman.conf')
+STATE = Path('/var/lib/tb132fu/desktop-repository.json')
+PENDING = STATE.with_suffix('.pending')
+STOCK = '73cfbc401786a7b08c9ed61dbe000b78994e060d8b5a5b14d6de4a037fdc3d5f'
+BLOCK = (f'[{NAME}]\nSigLevel = Required TrustedOnly\nServer = file://{DIR}\n\n').encode()
+LOCK = Path('/var/lib/pacman/db.lck')
+KEYRING = '/etc/pacman.d/gnupg'
+
+
+def require(ok, reason):
+    if not ok:
+        raise RuntimeError(reason)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def read(path):
+    s = path.lstat()
+    require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and s.st_uid == s.st_gid == 0 and
+            not s.st_mode & 0o022, 'Unexpected file owner, mode or type for ' + str(path))
+    return path.read_bytes()
+
+
+def run(*args):
+    return subprocess.check_output(args, text=True, timeout=60, env={
+        'PATH': '/usr/bin:/usr/sbin:/bin:/sbin', 'LC_ALL': 'C', 'HOME': '/root'
+    })
+
+
+def sync_dir(folder):
+    fd = os.open(folder, os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write(path, data, before=None):
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete_on_close=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        if path == CONF:
+            os.fchmod(tmp.fileno(), stat.S_IMODE(CONF.stat().st_mode))
+        os.fsync(tmp.fileno())
+        tmp.close()
+        if path == CONF:
+            repos = run('/usr/bin/pacman-conf', '--config', tmp.name, '--repo-list').splitlines()
+            expected = [NAME] if BLOCK in data else []
+            require(repos[:len(expected)] == expected and repos.count(NAME) == len(expected) and
+                    len(repos) > len(expected), 'Invalid proposed repository order')
+            require(not LOCK.exists() and read(CONF) == before, 'Pacman state changed, retry when idle')
+        os.replace(tmp.name, path)
+        sync_dir(path.parent)
+
+
+def record(path, obj):
+    write(path, (json.dumps(obj, sort_keys=True) + '\n').encode())
+
+
+def verify_bundle():
+    profile = json.loads(read(DIR.parent / 'platform-profile.json'))
+    repo = profile['desktop_repository']
+    require(repo['name'] == NAME and re.fullmatch('[0-9A-F]{40}', repo['fingerprint']),
+            'Missing desktop signing identity')
+    names = {'certificate.gpg', NAME + '.db', NAME + '.files'}
+    names.update(item['package'] for item in repo['packages'].values())
+    names.update({n + '.sig' for n in names if n != 'certificate.gpg'})
+    require(len(names) == 13 and all(Path(n).name == n and n not in ('.', '..') for n in names),
+            'Unexpected repository contents')
+    for name in names:
+        item = DIR / name
+        require(digest(read(item)) == profile['files_sha256'][str(item.relative_to('/'))],
+                'Damaged desktop snapshot file ' + name)
+    return repo['fingerprint']
+
+
+def known(fp):
+    output = run('/usr/bin/gpg', '--homedir', KEYRING, '--no-options', '--batch',
+                 '--with-colons', '--list-keys')
+    return any(l.startswith('fpr:') and l.split(':')[9] == fp for l in output.splitlines())
+
+
+def drop_owned(receipt):
+    fp = receipt['fingerprint']
+    require(re.fullmatch('[A-F0-9]{40}', fp) and type(receipt['added_key']) is bool,
+            'Invalid desktop setup receipt')
+    if receipt['added_key'] and known(fp):
+        run('/usr/bin/pacman-key', '--delete', fp)
+        require(not known(fp), 'Could not remove desktop signing certificate')
+
+
+def setup(mode):
+    require(os.geteuid() == 0 and os.uname().machine == 'aarch64', 'Requires the native Arch system')
+    require(not LOCK.exists(), 'A pacman transaction is active or needs recovery')
+    before = read(CONF)
+    previous = json.loads(read(STATE)) if STATE.exists() else {}
+    pending = json.loads(read(PENDING)) if PENDING.exists() else {}
+    if mode == 'disable':
+        receipt = pending or previous
+        if not receipt.get('enabled'):
+            require(BLOCK not in before, 'Unmanaged desktop entry')
+            return
+        if BLOCK in before:
+            require(before.count(BLOCK) == 1 and before.count(f'[{NAME}]'.encode()) == 1,
+                    'Desktop entry was edited')
+            write(CONF, before.replace(BLOCK, b'', 1), before)
+        else:
+            require(NAME not in run('/usr/bin/pacman-conf', '--repo-list').splitlines(),
+                    'Desktop entry was edited')
+        drop_owned(receipt)
+        record(STATE, {'enabled': False})
+        PENDING.unlink(missing_ok=True)
+        sync_dir(STATE.parent)
+        return
+
+    if mode == 'first-boot' and previous and not pending:
+        return
+    if BLOCK in before:
+        require(before.count(BLOCK) == 1, 'Repeated desktop repository entry')
+        baseline = before.replace(BLOCK, b'', 1)
+    else:
+        baseline = before
+    if digest(baseline) != STOCK or (BLOCK in before and not (pending or previous.get('enabled'))):
+        if mode == 'first-boot' and not pending:
+            print('Custom pacman configuration left unchanged. Review the desktop repository manually.')
+            record(STATE, {'enabled': False, 'custom': True})
+            return
+        raise RuntimeError('Automatic setup requires the original TB132FU pacman configuration')
+    fp = verify_bundle()
+    proposed = baseline.replace(b'[core]\n', BLOCK + b'[core]\n', 1)
+    require(BLOCK in proposed and before in (proposed, baseline), 'Unexpected configuration')
+    receipt = pending or (previous if previous.get('enabled') else {})
+    if not receipt:
+        receipt = dict(enabled=True, fingerprint=fp, added_key=not known(fp))
+    require(receipt['fingerprint'] == fp, 'Desktop signing key changed, review the transition')
+    record(PENDING, receipt)
+    try:
+        if receipt['added_key'] and (not previous.get('enabled') or not known(fp)):
+            run('/usr/bin/pacman-key', '--add', DIR / 'certificate.gpg')
+            require(known(fp), 'Desktop key is missing')
+            run('/usr/bin/pacman-key', '--lsign-key', fp)
+        for suffix in ('.db', '.files'):
+            run('/usr/bin/pacman-key', '--verify', DIR / (NAME + suffix + '.sig'), DIR / (NAME + suffix))
+        if proposed != before:
+            write(CONF, proposed, before)
+        record(STATE, receipt)
+    except BaseException:
+        # Keep the pending receipt if the config has committed or rollback fails.
+        if read(CONF) == baseline and not previous.get('enabled'):
+            drop_owned(receipt)
+            PENDING.unlink()
+            sync_dir(STATE.parent)
+        raise
+    PENDING.unlink()
+    sync_dir(STATE.parent)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action', choices=('first-boot', 'enable', 'disable'))
+    args = parser.parse_args()
+    os.umask(0o077)
+    fd = os.open(STATE.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        setup(args.action)
+    finally:
+        os.close(fd)
+
+
+if __name__ == '__main__':
+    main()
