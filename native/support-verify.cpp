@@ -111,7 +111,7 @@ int main(int argc, char** argv) {
     archboot::SupportManifest manifest;
     std::string error;
     if (!archboot::verifySupportManifest(document, proof, publicKey,
-            argv[3], argv[4], argv[5], argv[6], 3, &manifest, &error)) {
+            argv[3], argv[4], argv[5], argv[6], archboot::kSupportReaderVersion, &manifest, &error)) {
         std::fprintf(stderr, "support-verify phase=manifest: %s\n", error.c_str());
         return 1;
     }

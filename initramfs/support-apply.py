@@ -21,6 +21,22 @@ os.environ["LC_ALL"]="C"
 phase="admission"
 def require(condition,message):
  if not condition:raise RuntimeError(message)
+def selected_source(manifest,index):
+ # The native verifier authenticates and checks the entire document. Only
+ # resolve this journal row, without modifying the authenticated bytes.
+ version=manifest["schema_version"]
+ require(type(version) is int and version in (1,2) and
+         manifest["workflow"]=="clone-before-update-v1","Unsupported update workflow")
+ rows=manifest["sources"]
+ require(isinstance(rows,list) and type(index) is int and 0<=index<len(rows),"Unknown source family")
+ source=rows[index]
+ require(isinstance(source,dict),"Invalid source family")
+ if "same_profile_as" not in source:return source
+ ref=source["same_profile_as"]
+ require(version==2 and set(source)=={"image_build_id","same_profile_as"} and
+         type(ref) is int and 0<=ref<index and isinstance(rows[ref],dict) and
+         "same_profile_as" not in rows[ref],"Invalid source profile reference")
+ return dict(rows[ref],image_build_id=source["image_build_id"])
 def sha(path):
  with path.open("rb") as f:return hashlib.file_digest(f,"sha256").hexdigest()
 def doc(path):
@@ -95,9 +111,8 @@ try:
  require(Path("/etc/tb132fu/install-profile").read_text().strip()=="TB132FU_CLEAN_FIRST_USER_V1","Wrong clone profile")
  require(all(re.fullmatch("[0-9a-f]{32}",v) for v in [a.parent_id,a.operation]),"Invalid installation identity")
  require(re.fullmatch("[0-9a-f]{64}",a.manifest_sha256) is not None and sha(a.manifest)==a.manifest_sha256,"Authenticated manifest bytes changed")
- manifest=doc(a.manifest);require(manifest["schema_version"]==1 and manifest["workflow"]=="clone-before-update-v1","Unsupported update workflow")
- require(0<=a.source_index<len(manifest["sources"]),"Unknown source family")
- source=manifest["sources"][a.source_index]
+ manifest=doc(a.manifest)
+ source=selected_source(manifest,a.source_index)
  require(re.fullmatch(r"[A-Za-z0-9._+-]{1,128}",source["module_kernel_release"]) is not None and source["module_kernel_release"] not in (".",".."),"Invalid source kernel release")
  module_parent=Path("/usr/lib/modules")/source["module_kernel_release"]
  source_parents=set()
