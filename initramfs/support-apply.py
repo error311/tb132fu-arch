@@ -25,15 +25,15 @@ def selected_source(manifest,index):
  # The native verifier authenticates and checks the entire document. Only
  # resolve this journal row, without modifying the authenticated bytes.
  version=manifest["schema_version"]
- require(type(version) is int and version in (1,2) and
-         manifest["workflow"]=="clone-before-update-v1","Unsupported update workflow")
+ require(type(version) is int and version in (1,2,3) and
+         manifest["workflow"]==("snapshot-or-clone-v1" if version==3 else "clone-before-update-v1"),"Unsupported update workflow")
  rows=manifest["sources"]
  require(isinstance(rows,list) and type(index) is int and 0<=index<len(rows),"Unknown source family")
  source=rows[index]
  require(isinstance(source,dict),"Invalid source family")
  if "same_profile_as" not in source:return source
  ref=source["same_profile_as"]
- require(version==2 and set(source)=={"image_build_id","same_profile_as"} and
+ require(version in (2,3) and set(source)=={"image_build_id","same_profile_as"} and
          type(ref) is int and 0<=ref<index and isinstance(rows[ref],dict) and
          "same_profile_as" not in rows[ref],"Invalid source profile reference")
  return dict(rows[ref],image_build_id=source["image_build_id"])

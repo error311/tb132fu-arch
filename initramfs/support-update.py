@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Early maintenance owner: update only a verified clone, then retire to Android.
+"""Early maintenance owner: prepare changed blocks or update a verified full copy.
 
 Exit 3: no maintenance request, continue ordinary OS selection.
 Exit 0/4: completed/failed work with checked retirement, continue Android.
@@ -18,7 +18,7 @@ phase="admission";first=None;media_mounted=False;root_mounted=False;loop=None;ch
 request=None;manifest=None;consumed=False;successful=False;report=None;no_request=False
 retirement_failed=False;report_attempted=False;loop_unknown=False
 area=Path("/run/tb132fu/support-update");media=area/"media";root=area/"root";control=area/"control"
-stage=None;update=None
+stage=None;update=None;snapshot=None
 display=MaintenanceSplash(area)
 
 def require(value,message):
@@ -88,7 +88,7 @@ def attach_loop():
  loop=actual[0] if actual else None;loop_unknown=False
  require(q.returncode==0 and loop is not None and q.stdout.decode().strip()==loop,"Loop attachment failed or selected a different backing")
 
-def _retire_root():
+def _retire_root(complete=False):
  global child,root_mounted,loop,loop_unknown
  if child is not None:
   if child.poll() is None:
@@ -102,6 +102,8 @@ def _retire_root():
   require(not mounted(root),"Clone unmount not proved")
   if q.returncode:print("Clone already absent after umount rc="+str(q.returncode),file=sys.stderr)
   root_mounted=False
+ if snapshot is not None:
+  snapshot.close(complete)
  if loop_unknown:
   actual=associated();require(len(actual)<=1,"Uncertain loop attachment retained")
   loop=actual[0] if actual else None;loop_unknown=False
@@ -110,17 +112,17 @@ def _retire_root():
   require(not associated(),"Loop backing still retained after detach")
   loop=None
 
-def retire_root():
+def retire_root(complete=False):
  global retirement_failed
  require(not retirement_failed,"A failed inverse retained the clone backing")
- try:_retire_root()
+ try:_retire_root(complete)
  except BaseException:
   retirement_failed=True
   raise
 
 def retire_media():
  global media_mounted
- require(not root_mounted and loop is None and not loop_unknown and child is None,"Retained clone supplier")
+ require(not root_mounted and loop is None and not loop_unknown and child is None and (snapshot is None or (not snapshot.attempted and not snapshot.loops)),"Retained clone supplier")
  if media_mounted:
   q=command(["/usr/bin/umount",str(media)],allowed=tuple(range(256)))
   require(not mounted(media),"SD unmount not proved")
@@ -209,10 +211,21 @@ try:
  require(context["version"]==1 and context["operation"]==operation and context["installed_id"]==request["installed_id"] and context["manifest_sha256"]==request["manifest_sha256"],"Wrong update context")
  index=context["source_index"];require(type(index) is int and 0<=index<len(manifest["sources"]),"Unknown source family")
  original=canonical(media/layout["image_relative"])
- stage=canonical(original.parent/("u"+operation[:14]))
- source_stat=original.lstat();stage_stat=stage.lstat()
- require(stat.S_ISREG(source_stat.st_mode) and source_stat.st_nlink==1 and stat.S_ISREG(stage_stat.st_mode) and stage_stat.st_nlink==1 and (source_stat.st_dev,source_stat.st_ino)!=(stage_stat.st_dev,stage_stat.st_ino),"Invalid original/clone identity")
- require(source_stat.st_dev==stage_stat.st_dev==media.stat().st_dev and source_stat.st_size==stage_stat.st_size==context["image_bytes"] and 0<stage_stat.st_size<=256*1024**3,"Clone size or device changed")
+ fast=request["schema_version"]==3
+ if fast:
+  from support_snapshot import Snapshot,source_anchor
+  require(manifest["schema_version"]==3 and manifest["workflow"]=="snapshot-or-clone-v1","Unapproved preparation workflow")
+  source_stat=original.lstat()
+  require(type(context["image_bytes"]) is int and source_stat.st_size==context["image_bytes"] and
+          source_stat.st_dev==media.stat().st_dev and
+          source_anchor(original)==request["source_anchor_sha256"],"Wrong snapshot origin")
+  require(not os.path.lexists(original.parent/("u"+operation[:14])),"Unexpected full copy")
+  stage=original
+ else:
+  stage=canonical(original.parent/("u"+operation[:14]))
+  source_stat=original.lstat();stage_stat=stage.lstat()
+  require(stat.S_ISREG(source_stat.st_mode) and source_stat.st_nlink==1 and stat.S_ISREG(stage_stat.st_mode) and stage_stat.st_nlink==1 and (source_stat.st_dev,source_stat.st_ino)!=(stage_stat.st_dev,stage_stat.st_ino),"Invalid original/clone identity")
+  require(source_stat.st_dev==stage_stat.st_dev==media.stat().st_dev and source_stat.st_size==stage_stat.st_size==context["image_bytes"] and 0<stage_stat.st_size<=256*1024**3,"Clone size or device changed")
  display.start()
  phase="verify-packages"
  packages=canonical(update/"packages")
@@ -221,18 +234,26 @@ try:
  phase="verify-personalized-clone"
  # For support request schema 2 this is the first full readback of the fsynced clone.
  # Keep it before the writable remount, request consumption, loop attachment and fsck.
- require(digest(stage,"Checking your Arch copy")==request["original_sha256"],"Personalized clone changed before maintenance")
+ if not fast:
+  require(digest(stage,"Checking your Arch copy")==request["original_sha256"],"Personalized clone changed before maintenance")
  require(command(["/usr/bin/blkid","-p","-s","UUID","-o","value",str(stage)]).stdout.decode().strip()==layout["root_uuid"],"Wrong clone filesystem UUID")
  require(not associated(),"Clone already has an owner")
  phase="consume-request"
  command(["/usr/bin/mount","-i","-o","remount,rw,nosuid,nodev,noexec",str(media)])
  q=command([VERIFY,"consume-request",str(directory),a.image,operation])
  require(json.loads(q.stdout,object_pairs_hook=unique_pairs)==request,"Request changed during admission");consumed=True
- phase="attach-clone";attach_loop()
- phase="clone-filesystem-check";display.stage("Checking Arch storage");command(["/usr/bin/e2fsck","-p",loop],allowed=(0,1),timeout=180)
+ if fast:
+  phase="attach-snapshot"
+  snapshot=Snapshot(area,original,operation,command)
+  guest_device=snapshot.create()
+ else:
+  phase="attach-clone";attach_loop()
+  guest_device=loop
+ phase="clone-filesystem-check";display.stage("Checking Arch storage");command(["/usr/bin/e2fsck","-p",guest_device],allowed=(0,1),timeout=180)
  phase="mount-clone"
  root_mounted=True
- q=command(["/usr/bin/mount","-i","-t","ext4","-o","rw,nosuid,nodev",loop,str(root)],allowed=tuple(range(256)))
+ flags="rw,nosuid,nodev,noinit_itable" if fast else "rw,nosuid,nodev"
+ q=command(["/usr/bin/mount","-i","-t","ext4","-o",flags,guest_device,str(root)],allowed=tuple(range(256)))
  root_mounted=mounted(root);require(q.returncode==0 and root_mounted,"Clone mount failed")
  (root/"run/tb132fu-update").mkdir(mode=0o755,exist_ok=True)
  phase="guest-package-transaction"
@@ -242,11 +263,23 @@ try:
   child=subprocess.Popen(args,stdin=subprocess.DEVNULL,stdout=out,stderr=err,close_fds=True)
   code=child.wait(timeout=1200);child=None
  require(code==0,"Guest package transaction failed")
- phase="retire-clone";retire_root()
- phase="clone-readback";new_hash=digest(stage,"Verifying the updated Arch copy")
+ if fast:
+  phase="check-snapshot"
+  command(["/usr/bin/umount",str(root)])
+  require(not mounted(root),"Snapshot unmount not proved")
+  root_mounted=False
+  command(["/usr/bin/e2fsck","-fn",guest_device],timeout=180)
+ phase="retire-clone";retire_root(True)
+ if fast:
+  phase="export-changes"
+  proof=snapshot.export(update,display)
+  proof.update(version=2,source_anchor_sha256=request["source_anchor_sha256"])
+ else:
+  phase="clone-readback";new_hash=digest(stage,"Verifying the updated Arch copy")
+  proof=dict(version=1,original_sha256=request["original_sha256"],stage_sha256=new_hash,image_bytes=stage_stat.st_size)
  display.stage("Returning to Pure Pixel")
  require(display.close(),"Maintenance display owner retirement not proved")
- report={"version":1,"status":"READY_FOR_ANDROID_VERIFICATION","operation":operation,"manifest_sha256":request["manifest_sha256"],"original_sha256":request["original_sha256"],"stage_sha256":new_hash,"image_bytes":stage_stat.st_size,"all_guest_owners_retired":True,"maintenance_display":display.summary()}
+ report={**proof,"status":"READY_FOR_ANDROID_VERIFICATION","operation":operation,"manifest_sha256":request["manifest_sha256"],"all_guest_owners_retired":True,"maintenance_display":display.summary()}
  save_report(report);successful=True
 except BaseException as error:
  if not no_request:record(error)
