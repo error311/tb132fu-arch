@@ -1,5 +1,5 @@
 diff --git a/panels/system/about/cc-about-page.c b/panels/system/about/cc-about-page.c
-index 3f006ada0c62a07c84421b4541769bb61a0f6fe4..ff88ae4ad47a7eb7ebf3f53da0157ac4567c74a8 100644
+index deb2878edb2064b07f48533cf8f72b501325b73e..9593075bef77c739503e633e4d979c927630993b 100644
 --- a/panels/system/about/cc-about-page.c
 +++ b/panels/system/about/cc-about-page.c
 @@ -180,7 +180,9 @@ get_renderer_from_helper (const char **env)
