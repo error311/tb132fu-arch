@@ -1,31 +1,37 @@
-# Arch Linux preview for Lenovo TB132FU
+# Arch Linux ARM for Lenovo TB132FU
 
-This **experimental preview** focuses on native boot, Android/Arch dual boot,
-and basic hardware support. The Boot Arch app starts Arch from a microSD card
-using the shared Pure Pixel 17.2 R13/K7 kernel. A normal restart from Arch returns
-to Pure Pixel.
+Boot Arch starts a native GNOME desktop from a portable exFAT microSD
+card on the Lenovo Tab P11 Pro Gen 2. Android and Arch use the same
+[Linux 6.12.119 K8 kernel](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8).
+A normal restart returns to Android.
 
-The preview runs from microSD. App launches and updates depend on card speed.
-Feedback on installation, boot and return to Android is welcome. Arch feature
-requests are closed for this preview.
+## Installation and updates
 
-## Preview images and support updates
+For a new installation on Pure Pixel R14, download the matching image
+in Boot Arch or import it from [Arch releases](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/releases/).
+R14 uses `release-20261218.1` and `support-20261218.1`.
 
-Install the matching image from the [SourceForge Arch preview](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/preview/).
-After upgrading Pure Pixel to R13, open Boot Arch and choose
-**Update Arch support** for an existing managed installation. On return to
-Android, reopen Boot Arch and select **Continue support update** to finish.
-This path preserves the Arch account, installed apps, and home files.
-K7 adds preserving upgrades from K6 and keeps the earlier supported
-installation profiles. Back up important files before updating. Installing
-the clean image again replaces the existing Arch installation.
+For an existing managed preview, upgrade Android first. Choose **Update
+Arch support** in Boot Arch. The app shows how much free space the update
+needs. Eligible installations use changed blocks with recovery data on
+internal storage. A separate SD copy is available when needed. Keep the
+card inserted through the restart. On return to Android, tap **Finish
+update** or **Finish verification** in the app or its notification.
+This path preserves user accounts, installed apps and files. Back up
+important data before updating. A clean reinstall replaces Arch data.
 
-See the [Linux 6.12.119 K7 source](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r13-k7) for the shared kernel.
+Arch uses a signed local repository for four desktop packages. Run
+`sudo pacman -Syu` for full distribution upgrades. If you maintain your
+own pacman configuration, review the repository order before updating.
+The common kernel, Mesa and tablet platform support come from Boot Arch.
+
+Performance depends on the microSD card. Cameras are unavailable in Arch
+and high-resolution video in a browser can stutter.
 
 ## Source layout
 
 The Android app and Binder service are maintained in the
-[R13 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r13-k7).
+[R14 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8).
 The code here covers early userspace boot selection, support verification,
 first-user desktop integration, and platform package inputs.
 
@@ -35,28 +41,37 @@ support verifier sources under `android/native/` use the same contracts as
 the Android service. `recipes/` and the package lock files record the
 selected desktop and graphics inputs.
 
+To run `tools/test-support-profiles.py`, use the signed
+`arch/config/support-v1.json` from the matching Android device tree as
+`android/config/support-v1.json` in a test checkout. The test expands and
+rebuilds the supported installation profiles.
+
 ## Build the platform package
 
-Use a Python version with Zstandard support in `tarfile`. Run the build from this source checkout.
+Use Python with Zstandard support in `tarfile`. Run from this checkout.
+For a package with the desktop repository, supply a locally signed
+repository, its independently verified lock and the expected lock digest.
 
 ```sh
 work=$(mktemp -d)
 python3 tools/build-clean-platform-package.py \
   --work-root "$work" \
-  --output "$work/purepixel-tb132fu-platform-0.1-35-aarch64.pkg.tar.zst" \
-  --record "$work/platform-package" --package-release 35
+  --output "$work/purepixel-tb132fu-platform-0.1-50-aarch64.pkg.tar.zst" \
+  --record "$work/platform-package" --package-release 50 \
+  --desktop-repository "$DESKTOP_REPOSITORY" \
+  --desktop-lock "$DESKTOP_LOCK" --desktop-lock-sha256 "$DESKTOP_LOCK_SHA256"
 ```
 
-The full preview image and support archive require the matching kernel module
-package, Mesa integration, pinned desktop packages, an authenticated Arch Linux
-ARM root, and independently supplied device firmware and calibration. Build
-outputs and personal installations belong in separate working directories.
+`recipes/gnome-sources.tsv` lists the upstream archives and the matching
+GNOME Control Center, Settings Daemon, Shell and Mutter patches. Apply each
+patch from the root of the corresponding verified source archive. The Mesa
+source base and patch are recorded in `native-graphics-runtime-lock.json`
+and `recipes/patches/`.
 
-`recipes/gnome-sources.tsv` pins the upstream GNOME release archives and the
-three matching TB132FU source patches. Apply the component patch from the root
-of its verified upstream source tree. The Mesa source base and patch are
-recorded by `native-graphics-runtime-lock.json` and `recipes/patches/`.
-Component changes retain the applicable upstream license notices.
+Creating the full image also requires a matching kernel module package,
+Mesa integration, an authenticated Arch Linux ARM root and independently
+supplied firmware and calibration. Keep builds and personal installations
+in separate working directories.
 
 ## License
 
