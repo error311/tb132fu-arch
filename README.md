@@ -2,14 +2,14 @@
 
 Boot Arch starts a native GNOME desktop from a portable exFAT microSD
 card on the Lenovo Tab P11 Pro Gen 2. Android and Arch use the same
-[Linux 6.12.119 K8 kernel](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8).
+[Linux 6.12.119 K8 kernel](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8-rev2).
 A normal restart returns to Android.
 
 ## Installation and updates
 
 For a new installation on Pure Pixel R14, download the matching image
 in Boot Arch or import it from [Arch releases](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/releases/).
-R14 uses `release-20261218.1` and `support-20261218.1`.
+R14 revision 2 uses `release-20261219.1` and `support-20261219.1`.
 
 For an existing managed preview, upgrade Android first. Choose **Update
 Arch support** in Boot Arch. The app shows how much free space the update
@@ -31,7 +31,7 @@ and high-resolution video in a browser can stutter.
 ## Source layout
 
 The Android app and Binder service are maintained in the
-[R14 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8).
+[R14 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8-rev2).
 The code here covers early userspace boot selection, support verification,
 first-user desktop integration, and platform package inputs.
 
@@ -56,8 +56,8 @@ repository, its independently verified lock and the expected lock digest.
 work=$(mktemp -d)
 python3 tools/build-clean-platform-package.py \
   --work-root "$work" \
-  --output "$work/purepixel-tb132fu-platform-0.1-50-aarch64.pkg.tar.zst" \
-  --record "$work/platform-package" --package-release 50 \
+  --output "$work/purepixel-tb132fu-platform-0.1-51-aarch64.pkg.tar.zst" \
+  --record "$work/platform-package" --package-release 51 \
   --desktop-repository "$DESKTOP_REPOSITORY" \
   --desktop-lock "$DESKTOP_LOCK" --desktop-lock-sha256 "$DESKTOP_LOCK_SHA256"
 ```
