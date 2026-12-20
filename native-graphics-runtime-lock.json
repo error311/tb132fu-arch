@@ -1,11 +1,11 @@
 {
   "version": 1,
   "package": "purepixel-tb132fu-mesa-runtime",
-  "package_version": "26.3.0.a10-25",
-  "package_sha256": "9c977a72044fc6c493204b5702075d6e2c9019c148a1e85fb826aa0a0c77b36c",
+  "package_version": "26.3.0.a10-26",
+  "package_sha256": "380d0dd0cb32daa894d2f128c083b6494169ecf34b8c445e74d08f2c200d8b9e",
   "prefix": "/opt/tb132fu/gpu-a10",
   "source_base_commit": "62018912629bdf861d7799857f573c76f5375cfc",
   "source_patch_sha256": "845ccf0456c63dcf2e7ed9afd638900fa11738b19372be3929a97212b573ca18",
-  "kernel_image_sha256": "3689a20640ee5cc35c68b5d9c956192349a4ce189d02fdb6575969598febc7bc",
+  "kernel_image_sha256": "311548dccadbbbb625e883ea313ac1edbe1366b02ef40a67b11e5f908e602026",
   "driver_sha256": "7e04ecfce209433c81bbbd4789473963c6e9bdcade4e1d01cfaf16a9d74f4019"
 }
