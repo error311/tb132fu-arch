@@ -2,14 +2,15 @@
 
 Boot Arch starts a native GNOME desktop from a portable exFAT microSD
 card on the Lenovo Tab P11 Pro Gen 2. Android and Arch use the same
-[Linux 6.12.119 K8 kernel](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8-rev3).
+[Linux 6.12.119 K8 kernel](https://github.com/error311/tb132fu-kernel/tree/purepixel17-r14-k8-rev4).
 A normal restart returns to Android.
 
 ## Installation and updates
 
 For a new installation on Pure Pixel R14, download the matching image
 in Boot Arch or import it from [Arch releases](https://sourceforge.net/projects/purepixel17-tb132fu/files/arch/releases/).
-R14 revision 3 uses `release-20261220.1` and `support-20261220.1`.
+R14 revision 4 uses `release-20261220.1` and `support-20261220.1`.
+An installation already on these support packages needs no further Arch update for this Android revision.
 
 For an existing managed preview, upgrade Android first. Choose **Update
 Arch support** in Boot Arch. The app shows how much free space the update
@@ -31,7 +32,7 @@ and high-resolution video in a browser can stutter.
 ## Source layout
 
 The Android app and Binder service are maintained in the
-[R14 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8-rev3).
+[R14 Android device tree](https://github.com/error311/android_device_lenovo_tb132fu/tree/purepixel17-r14-k8-rev4).
 The code here covers early userspace boot selection, support verification,
 first-user desktop integration, and platform package inputs.
 
